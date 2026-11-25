@@ -156,6 +156,25 @@ impl Plugin for AhoyBox3dPlugin {
     }
 }
 
+/// Register native reconciliation only, without pickup, time advancement or KCC.
+/// The caller orders `PrepareNative` after external materializer command flushes.
+pub fn add_box3d_native_preparation_systems(app: &mut bevy_app::App, schedule: impl ScheduleLabel) {
+    app.add_systems(
+        schedule,
+        (
+            cleanup_box3d_shapes,
+            cleanup_box3d_bodies,
+            create_box3d_bodies,
+            create_box3d_shapes,
+            sync_box3d_body_changes,
+            sync_box3d_velocity_changes,
+            bevy_ecs::schedule::ApplyDeferred,
+        )
+            .chain()
+            .in_set(AhoyBox3dSystems::PrepareNative),
+    );
+}
+
 /// Register the existing KCC against an isolated collision-proxy scene.
 ///
 /// Insert [`AhoyBox3dConfig`], [`Box3dRuntime`] as a non-send resource, and
