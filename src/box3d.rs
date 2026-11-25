@@ -112,7 +112,16 @@ impl Plugin for AhoyBox3dPlugin {
             .init_resource::<Box3dArticulatedPickupConfig>()
             .insert_resource(self.config)
             .insert_non_send(Box3dRuntime::new(self.config))
-            .configure_sets(self.schedule, AhoyBox3dSystems::Tick)
+            .configure_sets(
+                self.schedule,
+                (
+                    AhoyBox3dSystems::PrepareNative,
+                    AhoyBox3dSystems::NativeSynchronized,
+                    AhoyBox3dSystems::Step,
+                )
+                    .chain()
+                    .in_set(AhoyBox3dSystems::Tick),
+            )
             .add_systems(
                 self.schedule,
                 (
@@ -122,6 +131,14 @@ impl Plugin for AhoyBox3dPlugin {
                     create_box3d_shapes,
                     sync_box3d_body_changes,
                     sync_box3d_velocity_changes,
+                    bevy_ecs::schedule::ApplyDeferred,
+                )
+                    .chain()
+                    .in_set(AhoyBox3dSystems::PrepareNative),
+            )
+            .add_systems(
+                self.schedule,
+                (
                     handle_box3d_pickup_input,
                     update_box3d_pickup_holds,
                     step_box3d,
@@ -130,15 +147,55 @@ impl Plugin for AhoyBox3dPlugin {
                     apply_box3d_kcc_impulses,
                 )
                     .chain()
-                    .in_set(AhoyBox3dSystems::Tick),
+                    .in_set(AhoyBox3dSystems::Step),
             )
-            .add_systems(PostUpdate, writeback_box3d_transforms);
+            .add_systems(
+                PostUpdate,
+                writeback_box3d_transforms.in_set(AhoyBox3dSystems::Writeback),
+            );
     }
+}
+
+/// Register the existing KCC against an isolated collision-proxy scene.
+///
+/// Insert [`AhoyBox3dConfig`], [`Box3dRuntime`] as a non-send resource, and
+/// [`Time`] before running this schedule. Only characters in this world are
+/// predicted. Proxy transforms/velocities are synchronized, but the native world
+/// is never stepped and no pickup constraints or dynamic-body impulses run.
+/// Do not also install [`AhoyBox3dPlugin`] on this same schedule/world.
+pub fn add_box3d_prediction_systems(app: &mut bevy_app::App, schedule: impl ScheduleLabel) {
+    app.add_systems(
+        schedule,
+        (
+            cleanup_box3d_shapes,
+            cleanup_box3d_bodies,
+            create_box3d_bodies,
+            create_box3d_shapes,
+            sync_box3d_body_changes,
+            sync_box3d_velocity_changes,
+            run_box3d_kcc,
+            spin_box3d_character_look,
+        )
+            .chain(),
+    );
 }
 
 #[derive(SystemSet, Debug, Clone, Copy, Hash, PartialEq, Eq)]
 pub enum AhoyBox3dSystems {
     Tick,
+    /// Native creation, cleanup, and body/velocity changes.
+    /// Ends with an explicit deferred-command flush before the sync checkpoint.
+    PrepareNative,
+    /// Post-preparation, pre-step checkpoint inside `Tick`.
+    /// Consumers may observe native/query state here. This ordering alone is not
+    /// a closure attestation: all external producers must precede it, and the
+    /// application must validate complete inventories and increment its sync-pass
+    /// serial only after that validation. No physics step has run yet.
+    NativeSynchronized,
+    /// Handle pickups, then advance native physics and the character controller.
+    Step,
+    /// Copy native poses to ECS transforms outside the fixed simulation schedule.
+    Writeback,
 }
 
 /// Settings for Ahoy's lightweight Box3D runtime.
@@ -491,6 +548,23 @@ pub fn clear_box3d_pickup_constraints(world: &mut World) {
     }
 }
 
+/// Release one actor's articulated pickup target without disturbing other actors.
+/// The held object keeps its current pose and velocity.
+pub fn release_box3d_pickup_actor(world: &mut World, actor: Entity) {
+    if let Some(mut constraints) = world.get_resource_mut::<Box3dPickupConstraints>()
+        && let Some(target) = constraints.0.remove(&actor)
+        && target.is_valid()
+    {
+        target.destroy();
+    }
+    if let Ok(mut entity) = world.get_entity_mut(actor) {
+        entity.remove::<Box3dHolding>();
+        if let Some(mut state) = entity.get_mut::<Box3dCharacterControllerState>() {
+            state.held_body = None;
+        }
+    }
+}
+
 /// Debug points for the active pickup ray and spring target.
 #[derive(Clone, Copy, Debug, Default, Resource)]
 pub struct Box3dPickupDebugState {
@@ -735,6 +809,8 @@ pub struct Box3dRuntime {
     shape_bodies: HashMap<Entity, Entity>,
     body_entities: HashMap<u64, Entity>,
     shape_entities: HashMap<u64, Entity>,
+    // Declared after `world` so borrowed native geometry outlives world destruction.
+    query_geometry: Vec<box3d::QueryGeometry>,
 }
 
 impl Box3dRuntime {
@@ -746,11 +822,22 @@ impl Box3dRuntime {
             shape_bodies: HashMap::default(),
             body_entities: HashMap::default(),
             shape_entities: HashMap::default(),
+            query_geometry: Vec::new(),
         }
     }
 
     pub fn world(&self) -> &box3d::World {
         &self.world
+    }
+
+    /// Immutable handles for externally registered bodies as well as Ahoy primitives.
+    pub fn registered_bodies(&self) -> impl Iterator<Item = (Entity, box3d::BodyId)> + '_ {
+        self.bodies.iter().map(|(entity, body)| (*entity, *body))
+    }
+
+    /// Own copied collision until after this runtime's native world has been destroyed.
+    pub fn retain_query_geometry(&mut self, geometry: box3d::QueryGeometry) {
+        self.query_geometry.push(geometry);
     }
 
     pub fn body(&self, entity: Entity) -> Option<box3d::BodyId> {
@@ -3614,6 +3701,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_checkpoint_observes_deferred_shapes_before_physics_step() {
+        #[derive(Component)]
+        struct Probe;
+        #[derive(Resource, Default)]
+        struct Observed(bool);
+        fn produce(mut commands: Commands) {
+            commands.spawn((
+                Probe,
+                AhoyBox3dBody::DYNAMIC,
+                AhoyBox3dCollider::cuboid(Vec3::splat(0.5)),
+                Transform::default(),
+            ));
+        }
+        fn observe(world: &mut World) {
+            let entity = world
+                .query_filtered::<Entity, With<Probe>>()
+                .single(world)
+                .expect("deferred producer was materialized");
+            let body = world
+                .get::<AhoyBox3dNativeBody>(entity)
+                .expect("native body registration was flushed")
+                .id;
+            let shape = world
+                .get::<AhoyBox3dShape>(entity)
+                .expect("native shape registration was flushed")
+                .id;
+            let runtime = world.non_send_resource::<Box3dRuntime>();
+            assert_eq!(runtime.bodies.get(&entity), Some(&body));
+            assert_eq!(runtime.shapes.get(&entity), Some(&shape));
+            assert_eq!(
+                body.transform().unwrap().p.y,
+                0.0,
+                "step ran before checkpoint"
+            );
+            world.resource_mut::<Observed>().0 = true;
+        }
+        let mut app = bevy_app::App::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(Duration::from_secs_f32(1.0 / 60.0));
+        app.insert_resource(time)
+            .init_resource::<Observed>()
+            .add_plugins(AhoyBox3dPlugin::default())
+            .add_systems(FixedUpdate, produce.before(AhoyBox3dSystems::PrepareNative))
+            .add_systems(
+                FixedUpdate,
+                observe.in_set(AhoyBox3dSystems::NativeSynchronized),
+            );
+        app.world_mut().run_schedule(FixedUpdate);
+        assert!(app.world().resource::<Observed>().0);
+        let world = app.world_mut();
+        let entity = world
+            .query_filtered::<Entity, With<Probe>>()
+            .single(world)
+            .unwrap();
+        let body = world.get::<AhoyBox3dNativeBody>(entity).unwrap().id;
+        assert!(
+            body.transform().unwrap().p.y < 0.0,
+            "native step did not follow checkpoint"
+        );
+    }
+    #[test]
     fn clearing_pickup_constraints_releases_only_native_targets() {
         let runtime = Box3dRuntime::new(AhoyBox3dConfig::default());
         let unrelated = runtime
@@ -5832,6 +5980,100 @@ mod tests {
         assert_eq!(runtime.body_entity(body_id), None);
         assert_eq!(runtime.shape_entity(second), None);
         assert_eq!(runtime.body_entity_for_shape(second), None);
+    }
+    #[test]
+    fn isolated_prediction_uses_same_kcc_without_advancing_dynamic_world() {
+        fn scene(prediction: bool) -> (bevy_app::App, Entity, Entity) {
+            let mut app = bevy_app::App::new();
+            app.insert_resource(Time::<()>::default());
+            if prediction {
+                let config = AhoyBox3dConfig::default();
+                app.insert_resource(config)
+                    .insert_non_send(Box3dRuntime::new(config));
+                add_box3d_prediction_systems(&mut app, FixedUpdate);
+            } else {
+                app.add_plugins(AhoyBox3dPlugin::default());
+            }
+            app.world_mut().spawn((
+                AhoyBox3dBody::STATIC,
+                AhoyBox3dCollider::cuboid(Vec3::new(50.0, 0.5, 50.0)),
+                Transform::from_xyz(0.0, -0.5, 0.0),
+            ));
+            let dynamic = app
+                .world_mut()
+                .spawn((
+                    AhoyBox3dBody::DYNAMIC,
+                    AhoyBox3dCollider::sphere(0.5),
+                    Transform::from_xyz(100.0, 20.0, 0.0),
+                    AhoyBox3dVelocity::linear(Vec3::new(0.0, -5.0, 0.0)),
+                ))
+                .id();
+            let player = app
+                .world_mut()
+                .spawn((
+                    Box3dCharacterController::default(),
+                    Transform::from_xyz(0.0, 2.0, 0.0),
+                ))
+                .id();
+            (app, player, dynamic)
+        }
+        let (mut authoritative, server_player, server_dynamic) = scene(false);
+        let (mut predicted, client_player, client_dynamic) = scene(true);
+        for _ in 0..90 {
+            for (app, player) in [
+                (&mut authoritative, server_player),
+                (&mut predicted, client_player),
+            ] {
+                app.world_mut()
+                    .get_mut::<AccumulatedInput>(player)
+                    .unwrap()
+                    .last_movement = Some(Vec2::Y);
+                app.world_mut()
+                    .resource_mut::<Time>()
+                    .advance_by(Duration::from_secs_f64(1.0 / 60.0));
+                app.world_mut().run_schedule(FixedUpdate);
+            }
+            let server = authoritative
+                .world()
+                .get::<Transform>(server_player)
+                .unwrap();
+            let client = predicted.world().get::<Transform>(client_player).unwrap();
+            assert!((server.translation - client.translation).length() < 0.00001);
+            assert_eq!(
+                authoritative
+                    .world()
+                    .get::<Box3dCharacterControllerState>(server_player)
+                    .unwrap()
+                    .velocity,
+                predicted
+                    .world()
+                    .get::<Box3dCharacterControllerState>(client_player)
+                    .unwrap()
+                    .velocity
+            );
+        }
+        let native_y = |app: &bevy_app::App, entity| {
+            app.world()
+                .non_send::<Box3dRuntime>()
+                .body(entity)
+                .unwrap()
+                .transform()
+                .unwrap()
+                .p
+                .y
+        };
+        assert_eq!(native_y(&predicted, client_dynamic), 20.0);
+        assert!(native_y(&authoritative, server_dynamic) < 19.0);
+        assert!(
+            predicted
+                .world()
+                .get::<Transform>(client_player)
+                .unwrap()
+                .translation
+                .z
+                .abs()
+                > 1.0
+        );
     }
 }
 
