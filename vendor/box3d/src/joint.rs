@@ -3,12 +3,12 @@ use std::{ffi::c_void, marker::PhantomData, ops::Deref};
 use box3d_sys as sys;
 
 use crate::{
+    Error, Result,
     body::Body,
     events::{BodyId, JointId, WorldId},
     handle,
     math::{Quat, Transform, Vec3},
     world::World,
-    Error, Result,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -143,6 +143,25 @@ impl<'body, 'world> DistanceJointDef<'body, 'world> {
         }
     }
 
+    /// Normalize planned lengths before creating a joint, using current engine units.
+    ///
+    /// Zero lengths become the engine's linear slop. The maximum also covers the
+    /// normalized minimum, a stronger policy than native creation's raw-min clamp.
+    /// Keep the units configuration unchanged between planning and creation.
+    /// Invalid lengths or units leave this definition unchanged.
+    pub fn normalize_lengths(&mut self) -> Result<()> {
+        let (length, min_length, max_length) = normalized_distance_lengths(
+            self.length,
+            self.min_length,
+            self.max_length,
+            crate::length_units_per_meter(),
+        )?;
+        self.length = length;
+        self.min_length = min_length;
+        self.max_length = max_length;
+        Ok(())
+    }
+
     fn raw(&self, world: sys::b3WorldId) -> Result<sys::b3DistanceJointDef> {
         let mut raw = unsafe { sys::b3DefaultDistanceJointDef() };
         self.base.apply_to(world, &mut raw.base)?;
@@ -160,6 +179,29 @@ impl<'body, 'world> DistanceJointDef<'body, 'world> {
         raw.motorSpeed = self.motor_speed;
         Ok(raw)
     }
+}
+
+fn normalized_distance_lengths(
+    length: f32,
+    min_length: f32,
+    max_length: f32,
+    units_per_meter: f32,
+) -> Result<(f32, f32, f32)> {
+    if [length, min_length, max_length]
+        .into_iter()
+        .any(|value| !value.is_finite() || value < 0.0)
+        || !units_per_meter.is_finite()
+        || units_per_meter <= 0.0
+    {
+        return Err(Error::InvalidInput);
+    }
+    // box3d/constants.h: B3_LINEAR_SLOP, in the engine's current length units.
+    let slop = 0.005_f32 * units_per_meter;
+    if !slop.is_finite() || slop <= 0.0 {
+        return Err(Error::InvalidInput);
+    }
+    let min_length = min_length.max(slop);
+    Ok((length.max(slop), min_length, max_length.max(min_length)))
 }
 
 #[derive(Clone, Copy)]
@@ -1652,5 +1694,74 @@ mod tests {
         assert!(ids.contains(&distance.id()));
         assert!(ids.contains(&filter.id()));
         assert!(ids.iter().all(|id| id.is_valid()));
+    }
+
+    #[test]
+    fn distance_lengths_normalize_for_units_before_construction() {
+        assert_eq!(
+            normalized_distance_lengths(0.0, 0.0, 0.0, 100.0).unwrap(),
+            (0.5, 0.5, 0.5)
+        );
+        assert_eq!(
+            normalized_distance_lengths(1.0, 3.0, 2.0, 1.0).unwrap(),
+            (1.0, 3.0, 3.0)
+        );
+        assert_eq!(
+            normalized_distance_lengths(2.0, 1.0, 4.0, 1.0).unwrap(),
+            (2.0, 1.0, 4.0)
+        );
+        for invalid in [f32::NAN, f32::INFINITY, -1.0] {
+            assert!(normalized_distance_lengths(invalid, 0.0, 0.0, 1.0).is_err());
+            assert!(normalized_distance_lengths(0.0, invalid, 0.0, 1.0).is_err());
+            assert!(normalized_distance_lengths(0.0, 0.0, invalid, 1.0).is_err());
+        }
+        for units in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::from_bits(1)] {
+            assert!(normalized_distance_lengths(0.0, 0.0, 0.0, units).is_err());
+        }
+    }
+
+    #[test]
+    fn distance_length_normalization_failure_is_atomic() {
+        let world = World::new(Vec3::ZERO);
+        let a = world.create_body(BodyDef::kinematic_at(Vec3::ZERO));
+        let b = world.create_body(BodyDef::dynamic_at(Vec3::ZERO));
+        let mut def = DistanceJointDef::new(&a, &b);
+        def.length = 0.0;
+        def.min_length = 0.0;
+        def.max_length = f32::NAN;
+        let before = (
+            def.length.to_bits(),
+            def.min_length.to_bits(),
+            def.max_length.to_bits(),
+        );
+        assert!(def.normalize_lengths().is_err());
+        assert_eq!(
+            (
+                def.length.to_bits(),
+                def.min_length.to_bits(),
+                def.max_length.to_bits()
+            ),
+            before
+        );
+    }
+
+    #[test]
+    fn distance_normalized_plan_matches_independent_native_lengths() {
+        let world = World::new(Vec3::ZERO);
+        let a = world.create_body(BodyDef::kinematic_at(Vec3::ZERO));
+        let b = world.create_body(BodyDef::dynamic_at(Vec3::ZERO));
+        for (length, min_length, max_length) in [(0.0, 0.0, 0.0), (0.0, 3.0, 1.0)] {
+            let mut def = DistanceJointDef::new(&a, &b);
+            def.length = length;
+            def.min_length = min_length;
+            def.max_length = max_length;
+            def.normalize_lengths().unwrap();
+            let expected = (def.length, def.min_length, def.max_length);
+            let joint = world.create_distance_joint(def);
+            assert_eq!(
+                (joint.length(), joint.min_length(), joint.max_length()),
+                expected
+            );
+        }
     }
 }

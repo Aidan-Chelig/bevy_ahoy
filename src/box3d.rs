@@ -122,6 +122,17 @@ impl Plugin for AhoyBox3dPlugin {
                     .chain()
                     .in_set(AhoyBox3dSystems::Tick),
             )
+            .configure_sets(
+                self.schedule,
+                (
+                    AhoyBox3dStepSystems::ControlMutation,
+                    AhoyBox3dStepSystems::FlushControl,
+                    AhoyBox3dStepSystems::PrePhysicsValidation,
+                    AhoyBox3dStepSystems::Physics,
+                )
+                    .chain()
+                    .in_set(AhoyBox3dSystems::Step),
+            )
             .add_systems(
                 self.schedule,
                 (
@@ -138,16 +149,24 @@ impl Plugin for AhoyBox3dPlugin {
             )
             .add_systems(
                 self.schedule,
+                (handle_box3d_pickup_input, update_box3d_pickup_holds)
+                    .chain()
+                    .in_set(AhoyBox3dStepSystems::ControlMutation),
+            )
+            .add_systems(
+                self.schedule,
+                bevy_ecs::schedule::ApplyDeferred.in_set(AhoyBox3dStepSystems::FlushControl),
+            )
+            .add_systems(
+                self.schedule,
                 (
-                    handle_box3d_pickup_input,
-                    update_box3d_pickup_holds,
                     step_box3d,
                     run_box3d_kcc,
                     spin_box3d_character_look,
                     apply_box3d_kcc_impulses,
                 )
                     .chain()
-                    .in_set(AhoyBox3dSystems::Step),
+                    .in_set(AhoyBox3dStepSystems::Physics),
             )
             .add_systems(
                 PostUpdate,
@@ -215,6 +234,22 @@ pub enum AhoyBox3dSystems {
     Step,
     /// Copy native poses to ECS transforms outside the fixed simulation schedule.
     Writeback,
+}
+
+/// Ordered sub-phases of [`AhoyBox3dSystems::Step`]. No validation or gating is
+/// installed by default. Applications can gate the complete `Physics` set after
+/// independently validating control mutations in `PrePhysicsValidation`.
+#[derive(SystemSet, Debug, Clone, Copy, Hash, PartialEq, Eq)]
+pub enum AhoyBox3dStepSystems {
+    /// Pickup input, hold targets, forces, and constraint lifecycle writes.
+    ControlMutation,
+    /// Explicit deferred-command flush after control mutations.
+    FlushControl,
+    /// Scheduling opportunity after control writes, before physics. This set
+    /// supplies no closure proof, simulation eligibility, or readiness decision.
+    PrePhysicsValidation,
+    /// Native step, KCC, look, and KCC impulses. Gate this entire set together.
+    Physics,
 }
 
 /// Settings for Ahoy's lightweight Box3D runtime.
@@ -1196,6 +1231,11 @@ fn handle_box3d_pickup_input(
                         * articulated_config.force_scale(articulated.region);
                     joint_def.lower_spring_force = -max_force;
                     joint_def.upper_spring_force = max_force;
+                    // Keep the planned settings equal to the submitted recipe.
+                    // On failure the owned target is dropped before publication.
+                    if joint_def.normalize_lengths().is_err() {
+                        continue;
+                    }
                     let joint = runtime.world().create_distance_joint(joint_def);
                     // The native world owns these handles for the pickup.
                     std::mem::forget(joint);
