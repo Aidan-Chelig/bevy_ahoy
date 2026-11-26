@@ -84,7 +84,7 @@ pub use query::{
     BodyCastHit, BodyClosestPoint, BodyPlane, CastHit, MoverPlane, QueryFilter, QueryStats, RayHit,
     ShapeProxy, ShapeRef,
 };
-pub use query_geometry::QueryGeometry;
+pub use query_geometry::{QueryGeometry, QueryGeometryExportError};
 pub use recording::{
     RecPlayer, RecPlayerInfo, RecQueryHit, RecQueryInfo, RecQueryType, Recording, validate_replay,
 };

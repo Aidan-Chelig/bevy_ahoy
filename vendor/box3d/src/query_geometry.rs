@@ -7,6 +7,23 @@ use std::{
     sync::Arc,
 };
 
+/// A byte-limit refusal distinguished from an existing geometry/export error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueryGeometryExportError {
+    /// The native-layout copy payload (or inline geometry metric) exceeds the limit.
+    CapacityExceeded,
+    Geometry(Error),
+}
+
+impl QueryGeometryExportError {
+    pub(crate) fn legacy(self) -> Error {
+        match self {
+            Self::CapacityExceeded => Error::InvalidInput,
+            Self::Geometry(error) => error,
+        }
+    }
+}
+
 /// An owned, aligned copy. No source-world pointers escape export.
 struct GeometryBytes {
     ptr: NonNull<u8>,
@@ -28,13 +45,39 @@ impl Drop for GeometryBytes {
     }
 }
 impl GeometryBytes {
+    #[cfg(test)]
     unsafe fn copy<T>(source: *const T, bytes: i32, limit: usize) -> Result<Self> {
-        let bytes = usize::try_from(bytes).map_err(|_| Error::InvalidInput)?;
-        if source.is_null() || bytes < std::mem::size_of::<T>() || bytes > limit {
-            return Err(Error::InvalidInput);
+        unsafe { Self::copy_limited(source, bytes, limit) }
+            .map_err(QueryGeometryExportError::legacy)
+    }
+
+    unsafe fn copy_limited<T>(
+        source: *const T,
+        bytes: i32,
+        limit: usize,
+    ) -> std::result::Result<Self, QueryGeometryExportError> {
+        unsafe { Self::copy_with_allocator(source, bytes, limit, |layout| alloc(layout)) }
+    }
+
+    // The allocator seam permits deterministic null-allocation checks without
+    // changing a process-wide allocator. Successful allocations must use `alloc`.
+    unsafe fn copy_with_allocator<T>(
+        source: *const T,
+        bytes: i32,
+        limit: usize,
+        allocate: impl FnOnce(Layout) -> *mut u8,
+    ) -> std::result::Result<Self, QueryGeometryExportError> {
+        use QueryGeometryExportError::{CapacityExceeded, Geometry};
+        let bytes = usize::try_from(bytes).map_err(|_| Geometry(Error::InvalidInput))?;
+        if source.is_null() || bytes < std::mem::size_of::<T>() {
+            return Err(Geometry(Error::InvalidInput));
         }
-        let layout = Layout::from_size_align(bytes, 64).map_err(|_| Error::InvalidInput)?;
-        let ptr = NonNull::new(unsafe { alloc(layout) }).ok_or(Error::Null)?;
+        let layout =
+            Layout::from_size_align(bytes, 64).map_err(|_| Geometry(Error::InvalidInput))?;
+        if bytes > limit {
+            return Err(CapacityExceeded);
+        }
+        let ptr = NonNull::new(allocate(layout)).ok_or(Geometry(Error::Null))?;
         unsafe {
             std::ptr::copy_nonoverlapping(source.cast::<u8>(), ptr.as_ptr(), bytes);
         }
@@ -91,6 +134,14 @@ impl QueryGeometry {
 }
 
 pub(crate) fn export(raw: sys::b3ShapeId, limit: usize) -> Result<QueryGeometry> {
+    export_limited(raw, limit).map_err(QueryGeometryExportError::legacy)
+}
+
+pub(crate) fn export_limited(
+    raw: sys::b3ShapeId,
+    limit: usize,
+) -> std::result::Result<QueryGeometry, QueryGeometryExportError> {
+    use QueryGeometryExportError::{CapacityExceeded, Geometry};
     let kind: ShapeType = unsafe { sys::b3Shape_GetType(raw) }.into();
     let mut result = QueryGeometry {
         kind,
@@ -112,17 +163,17 @@ pub(crate) fn export(raw: sys::b3ShapeId, limit: usize) -> Result<QueryGeometry>
             ShapeType::Hull => {
                 let data = sys::b3Shape_GetHull(raw);
                 if data.is_null() {
-                    return Err(Error::Null);
+                    return Err(Geometry(Error::Null));
                 }
-                Some(GeometryBytes::copy(data, (*data).byteCount, limit)?)
+                Some(GeometryBytes::copy_limited(data, (*data).byteCount, limit)?)
             }
             ShapeType::Mesh => {
                 let mesh = sys::b3Shape_GetMesh(raw);
                 if mesh.data.is_null() {
-                    return Err(Error::Null);
+                    return Err(Geometry(Error::Null));
                 }
                 result.scale = mesh.scale.into();
-                Some(GeometryBytes::copy(
+                Some(GeometryBytes::copy_limited(
                     mesh.data,
                     (*mesh.data).byteCount,
                     limit,
@@ -131,29 +182,211 @@ pub(crate) fn export(raw: sys::b3ShapeId, limit: usize) -> Result<QueryGeometry>
             ShapeType::HeightField => {
                 let data = sys::b3Shape_GetHeightField(raw);
                 if data.is_null() {
-                    return Err(Error::Null);
+                    return Err(Geometry(Error::Null));
                 }
-                Some(GeometryBytes::copy(data, (*data).byteCount, limit)?)
+                Some(GeometryBytes::copy_limited(data, (*data).byteCount, limit)?)
             }
             ShapeType::Compound => {
                 let data = sys::b3Shape_GetCompound(raw);
                 if data.is_null() {
-                    return Err(Error::Null);
+                    return Err(Geometry(Error::Null));
                 }
-                let copy = GeometryBytes::copy(data, (*data).byteCount, limit)?;
-                // Only the owned copy is fixed up. Never scrub or rewrite the source.
-                if sys::b3ConvertBytesToCompound(copy.ptr.as_ptr(), (*data).byteCount).is_null() {
-                    return Err(Error::InvalidInput);
-                }
-                Some(copy)
+                Some(copy_compound_limited(data, (*data).byteCount, limit)?)
             }
         };
         result.bytes = bytes.map(Arc::new);
     }
     if result.byte_count() > limit {
-        return Err(Error::InvalidInput);
+        return Err(CapacityExceeded);
     }
     Ok(result)
+}
+
+// Keep native conversion checks after the bounded copy, matching legacy export.
+unsafe fn copy_compound_limited(
+    data: *const sys::b3CompoundData,
+    bytes: i32,
+    limit: usize,
+) -> std::result::Result<GeometryBytes, QueryGeometryExportError> {
+    let copy = unsafe { GeometryBytes::copy_limited(data, bytes, limit)? };
+    // Only the owned copy is fixed up. Never rewrite the source allocation.
+    if unsafe { sys::b3ConvertBytesToCompound(copy.ptr.as_ptr(), bytes) }.is_null() {
+        return Err(QueryGeometryExportError::Geometry(Error::InvalidInput));
+    }
+    Ok(copy)
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+    use QueryGeometryExportError::{CapacityExceeded, Geometry};
+    use std::mem::size_of;
+
+    #[test]
+    fn limited_export_covers_all_native_geometry_kinds_and_legacy_mapping() {
+        let mesh = crate::Mesh::from_triangles(
+            &[
+                Vec3::ZERO,
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+            ],
+            &[0, 2, 1],
+        )
+        .unwrap();
+        let heights =
+            crate::HeightField::new(&[0.0, 0.25, 0.5, 0.0], 2, 2, Vec3::new(1.0, 1.0, 1.0))
+                .unwrap();
+        let compound = crate::Compound::new(&[crate::CompoundPart::Sphere {
+            center: Vec3::ZERO,
+            radius: 0.5,
+            material: crate::SurfaceMaterial::default(),
+        }])
+        .unwrap();
+        let world = crate::World::new(Vec3::ZERO);
+        let body = world.create_body(crate::BodyDef::default());
+        let scale = Vec3::new(2.0, 3.0, 4.0);
+        let shapes = [
+            (
+                ShapeType::Sphere,
+                body.create_sphere(Vec3::ZERO, 0.5, ShapeDef::default()),
+            ),
+            (
+                ShapeType::Capsule,
+                body.create_capsule(
+                    Vec3::ZERO,
+                    Vec3::new(0.0, 1.0, 0.0),
+                    0.5,
+                    ShapeDef::default(),
+                ),
+            ),
+            (
+                ShapeType::Hull,
+                body.create_box(Vec3::new(0.5, 0.5, 0.5), ShapeDef::default()),
+            ),
+            (
+                ShapeType::Mesh,
+                body.create_mesh(&mesh, scale, ShapeDef::default()),
+            ),
+            (
+                ShapeType::HeightField,
+                body.create_height_field(&heights, ShapeDef::default()),
+            ),
+            (
+                ShapeType::Compound,
+                body.create_compound(&compound, ShapeDef::default()),
+            ),
+        ];
+        for (kind, shape) in shapes {
+            let id = shape.id();
+            let legacy = id.export_query_geometry(usize::MAX).unwrap();
+            let metric = legacy.byte_count();
+            assert!(metric > 0);
+            if matches!(kind, ShapeType::Sphere | ShapeType::Capsule) {
+                assert_eq!(metric, size_of::<QueryGeometry>());
+                assert!(legacy.bytes.is_none());
+            }
+            let expected = legacy.canonical_bytes(usize::MAX).unwrap();
+            let limited = id.export_query_geometry_limited(metric).unwrap();
+            assert_eq!(limited.shape_type(), kind);
+            assert_eq!(limited.byte_count(), metric);
+            assert_eq!(limited.canonical_bytes(usize::MAX).unwrap(), expected);
+            if kind == ShapeType::Mesh {
+                assert_eq!(limited.scale, scale);
+            }
+            for limit in [0, metric - 1] {
+                assert_eq!(
+                    id.export_query_geometry_limited(limit).unwrap_err(),
+                    CapacityExceeded
+                );
+                assert_eq!(
+                    id.export_query_geometry(limit).unwrap_err(),
+                    Error::InvalidInput
+                );
+            }
+            // A second export checks the live source after both success/refusal paths.
+            let after = id.export_query_geometry(metric).unwrap();
+            assert_eq!(after.canonical_bytes(usize::MAX).unwrap(), expected);
+            drop(shape);
+            assert_eq!(limited.canonical_bytes(usize::MAX).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn limited_copy_rejects_bad_metadata_before_capacity_or_allocation() {
+        let source = [0_u64; 2];
+        let cases = [
+            (&source as *const [u64; 2], -1),
+            (&source as *const [u64; 2], 0),
+            (&source as *const [u64; 2], 8),
+            (std::ptr::null(), size_of::<[u64; 2]>() as i32),
+        ];
+        for (pointer, bytes) in cases {
+            let error = unsafe {
+                GeometryBytes::copy_with_allocator(pointer, bytes, 0, |_| {
+                    panic!("malformed metadata reached allocation")
+                })
+            }
+            .unwrap_err();
+            assert_eq!(error, Geometry(Error::InvalidInput));
+            assert_eq!(error.legacy(), Error::InvalidInput);
+        }
+        // The declared larger size is never copied or allocated on these refusals.
+        for bytes in [size_of::<[u64; 2]>() as i32, i32::MAX] {
+            let error = unsafe {
+                GeometryBytes::copy_with_allocator(&source, bytes, 0, |_| {
+                    panic!("over-limit copy reached allocation")
+                })
+            }
+            .unwrap_err();
+            assert_eq!(error, CapacityExceeded);
+        }
+    }
+
+    #[test]
+    fn limited_copy_keeps_allocator_null_distinct_from_capacity() {
+        let source = [0_u64; 2];
+        let bytes = size_of::<[u64; 2]>();
+        let error = unsafe {
+            GeometryBytes::copy_with_allocator(&source, bytes as i32, bytes, |layout| {
+                assert_eq!(layout.size(), bytes);
+                assert_eq!(layout.align(), 64);
+                std::ptr::null_mut()
+            })
+        }
+        .unwrap_err();
+        assert_eq!(error, Geometry(Error::Null));
+        assert_eq!(error.legacy(), Error::Null);
+    }
+
+    #[test]
+    fn limited_compound_copy_preserves_conversion_failure_and_source() {
+        // A complete header with an unsupported version fails before native fixup
+        // writes any pointer. No malformed fixture is installed in a native world.
+        let source = sys::b3CompoundData::default();
+        let bytes = size_of::<sys::b3CompoundData>();
+        assert_eq!(
+            unsafe { copy_compound_limited(&source, bytes as i32, bytes - 1) }.unwrap_err(),
+            CapacityExceeded
+        );
+        let error = unsafe { copy_compound_limited(&source, bytes as i32, bytes) }.unwrap_err();
+        assert_eq!(error, Geometry(Error::InvalidInput));
+        assert_eq!(error.legacy(), Error::InvalidInput);
+        assert_eq!(source.version, 0);
+        assert!(source.tree.nodes.is_null());
+    }
+
+    #[test]
+    fn limited_export_preserves_invalid_handle_classification() {
+        let id = crate::ShapeId::from_bits(0);
+        assert_eq!(
+            id.export_query_geometry_limited(0).unwrap_err(),
+            Geometry(Error::InvalidInput)
+        );
+        assert_eq!(
+            id.export_query_geometry(0).unwrap_err(),
+            Error::InvalidInput
+        );
+    }
 }
 
 impl crate::World {

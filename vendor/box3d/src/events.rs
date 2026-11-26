@@ -311,6 +311,27 @@ impl ShapeId {
         crate::query_geometry::export(self.raw, max_bytes)
     }
 
+    /// Copy trusted native geometry with a distinct byte-limit refusal.
+    ///
+    /// For sphere/capsule the metric is `size_of::<QueryGeometry>()`; for all
+    /// other kinds it is the copied native-layout payload, including padding.
+    /// The limit excludes Arc/header overhead, native allocations and canonical
+    /// encoding scratch. Preliminary pointer/count/layout checks precede the
+    /// limit, while compound conversion checks follow the copy. This is not a
+    /// decoder for arbitrary bytes or comprehensive topology/offset validation.
+    /// No source-world geometry is changed or stepped.
+    pub fn export_query_geometry_limited(
+        self,
+        max_bytes: usize,
+    ) -> std::result::Result<crate::QueryGeometry, crate::QueryGeometryExportError> {
+        if !self.is_valid() {
+            return Err(crate::QueryGeometryExportError::Geometry(
+                crate::Error::InvalidInput,
+            ));
+        }
+        crate::query_geometry::export_limited(self.raw, max_bytes)
+    }
+
     pub fn destroy(self, update_body_mass: bool) {
         handle::destroy_shape(self.raw, update_body_mass);
     }
