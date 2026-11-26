@@ -38,6 +38,11 @@ use crate::{
 pub use ::bevy_box3d;
 pub use ::box3d;
 
+mod pickup_obligations;
+pub use pickup_obligations::{
+    PickupObligation, PickupObligations, RawPickupError, box3d_pickup_obligations,
+};
+
 const MAX_BOX3D_DEPENETRATION_PLANES: usize = 8;
 const MAX_BOX3D_CLIP_PASSES: usize = 32;
 
