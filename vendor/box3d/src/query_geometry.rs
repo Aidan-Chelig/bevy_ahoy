@@ -98,6 +98,11 @@ impl QueryGeometry {
     pub fn shape_type(&self) -> ShapeType {
         self.kind
     }
+
+    /// Copy the body-local capsule when this geometry represents a capsule.
+    pub fn capsule(&self) -> Option<crate::Capsule> {
+        (self.kind == ShapeType::Capsule).then(|| self.capsule.into())
+    }
     pub fn byte_count(&self) -> usize {
         self.bytes
             .as_ref()
@@ -281,6 +286,18 @@ mod export_tests {
             let legacy = id.export_query_geometry(usize::MAX).unwrap();
             let metric = legacy.byte_count();
             assert!(metric > 0);
+            if kind == ShapeType::Capsule {
+                assert_eq!(
+                    legacy.capsule(),
+                    Some(crate::Capsule::new(
+                        Vec3::ZERO,
+                        Vec3::new(0.0, 1.0, 0.0),
+                        0.5,
+                    ))
+                );
+            } else {
+                assert_eq!(legacy.capsule(), None);
+            }
             if matches!(kind, ShapeType::Sphere | ShapeType::Capsule) {
                 assert_eq!(metric, size_of::<QueryGeometry>());
                 assert!(legacy.bytes.is_none());
