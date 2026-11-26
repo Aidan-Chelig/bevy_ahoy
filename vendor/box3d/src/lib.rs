@@ -17,20 +17,24 @@ mod joint;
 mod math;
 mod mesh;
 mod query;
+mod query_geometry;
 mod recording;
 mod shape;
 mod tasks;
 mod world;
 
 pub use base::{
-    byte_count, hash, is_double_precision, length_units_per_meter, milliseconds,
-    milliseconds_and_reset, set_length_units_per_meter, set_stall_threshold, sleep,
-    stall_threshold, ticks, version, yield_now, Version, HASH_INIT,
+    HASH_INIT, Version, byte_count, hash, is_double_precision, length_units_per_meter,
+    milliseconds, milliseconds_and_reset, set_length_units_per_meter, set_stall_threshold, sleep,
+    stall_threshold, ticks, version, yield_now,
 };
 pub use body::{Body, BodyDef, BodyType, MotionLocks};
 pub use callbacks::{FrictionCallback, PreSolveContact, RestitutionCallback};
-pub use character::{clip_vector, solve_planes, CollisionPlane, MoverCapsule};
+pub use character::{CollisionPlane, MoverCapsule, clip_vector, solve_planes};
 pub use collision::{
+    BoxShape, Capsule, DistanceOutput, FeaturePair, LocalManifold, LocalManifoldPoint,
+    MeshEdgeFlags, RayCastInput, ShapeCastInput, ShapeCastOutput, SimpleShape, Sphere, Sweep,
+    TimeOfImpactInput, TimeOfImpactOutput, TimeOfImpactState, TriangleFeature,
     collide_capsule_and_sphere, collide_capsule_and_triangle, collide_capsules,
     collide_hull_and_capsule, collide_hull_and_sphere, collide_hull_and_triangle, collide_hulls,
     collide_sphere_and_triangle, collide_spheres, compute_aabb, compute_capsule_aabb,
@@ -40,10 +44,7 @@ pub use collision::{
     overlap_hull, overlap_mesh, overlap_sphere, ray_cast_capsule, ray_cast_compound,
     ray_cast_height_field, ray_cast_hollow_sphere, ray_cast_hull, ray_cast_mesh, ray_cast_sphere,
     shape_cast, shape_cast_capsule, shape_cast_compound, shape_cast_height_field, shape_cast_hull,
-    shape_cast_mesh, shape_cast_sphere, shape_distance, time_of_impact, BoxShape, Capsule,
-    DistanceOutput, FeaturePair, LocalManifold, LocalManifoldPoint, MeshEdgeFlags, RayCastInput,
-    ShapeCastInput, ShapeCastOutput, SimpleShape, Sphere, Sweep, TimeOfImpactInput,
-    TimeOfImpactOutput, TimeOfImpactState, TriangleFeature,
+    shape_cast_mesh, shape_cast_sphere, shape_distance, time_of_impact,
 };
 pub use compound::{
     Compound, CompoundCapsule, CompoundChild, CompoundHull, CompoundMesh, CompoundPart,
@@ -51,8 +52,8 @@ pub use compound::{
 };
 pub use contact::{ContactData, ContactManifold, ContactPoint};
 pub use debug_draw::{
-    graph_color, make_debug_color, DebugDraw, DebugDrawOptions, DebugMaterial, DebugShapeHandle,
-    DEFAULT_DEBUG_MASK,
+    DEFAULT_DEBUG_MASK, DebugDraw, DebugDrawOptions, DebugMaterial, DebugShapeHandle, graph_color,
+    make_debug_color,
 };
 pub use dynamic_tree::{
     DynamicTree, TreeBoxCastInput, TreeCastHit, TreeClosestHit, TreeHit, TreeProxy,
@@ -61,8 +62,8 @@ pub use dynamic_tree::{
 pub use error::{Error, Result};
 pub use events::{
     BodyEvents, BodyId, BodyMoveEvent, ContactEvents, ContactHitEvent, ContactId,
-    ContactTouchEvent, JointEvent, JointEvents, JointId, SensorEvents, SensorTouchEvent, ShapeId,
-    WorldId,
+    ContactTouchEvent, DistanceJointSnapshot, DistanceJointSnapshotError, JointEvent, JointEvents,
+    JointId, SensorEvents, SensorTouchEvent, ShapeId, WorldId,
 };
 pub use hull::{BoxHull, Hull, HullRef};
 pub use joint::{
@@ -72,25 +73,25 @@ pub use joint::{
     WheelJoint, WheelJointDef,
 };
 pub use math::{
-    compute_cos_sin, compute_quat_between_unit_vectors, deterministic_atan2, is_bounded_aabb,
-    is_sane_aabb, is_valid_aabb, is_valid_float, is_valid_matrix3, is_valid_plane,
+    Aabb, CosSin, Filter, MassData, Matrix3, Plane, Quat, SegmentDistance, SurfaceMaterial,
+    Transform, Vec3, compute_cos_sin, compute_quat_between_unit_vectors, deterministic_atan2,
+    is_bounded_aabb, is_sane_aabb, is_valid_aabb, is_valid_float, is_valid_matrix3, is_valid_plane,
     is_valid_position, is_valid_quat, is_valid_transform, is_valid_vec3, is_valid_world_transform,
     line_distance, make_quat_from_matrix, point_to_segment_distance, segment_distance, steiner,
-    Aabb, CosSin, Filter, MassData, Matrix3, Plane, Quat, SegmentDistance, SurfaceMaterial,
-    Transform, Vec3,
 };
 pub use mesh::{HeightField, Mesh, MeshCreateOptions, MeshQueryTriangle, MeshTriangle};
 pub use query::{
     BodyCastHit, BodyClosestPoint, BodyPlane, CastHit, MoverPlane, QueryFilter, QueryStats, RayHit,
     ShapeProxy, ShapeRef,
 };
+pub use query_geometry::QueryGeometry;
 pub use recording::{
-    validate_replay, RecPlayer, RecPlayerInfo, RecQueryHit, RecQueryInfo, RecQueryType, Recording,
+    RecPlayer, RecPlayerInfo, RecQueryHit, RecQueryInfo, RecQueryType, Recording, validate_replay,
 };
 pub use shape::{Shape, ShapeDef, ShapeType};
 pub use tasks::MAX_WORKERS;
 pub use world::{
-    max_world_count, world_count, Capacity, ContactTuning, Counters, ExplosionDef, Profile, World,
+    Capacity, ContactTuning, Counters, ExplosionDef, Profile, World, max_world_count, world_count,
 };
 
 #[cfg(test)]

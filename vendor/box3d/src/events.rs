@@ -3,11 +3,10 @@ use std::{marker::PhantomData, mem::ManuallyDrop, slice};
 use box3d_sys as sys;
 
 use crate::{
-    handle,
+    Result, handle,
     math::{Matrix3, SurfaceMaterial, Transform, Vec3},
-    shape::{raw_shape_def, ShapeDef},
+    shape::{ShapeDef, raw_shape_def},
     world::World,
-    Result,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -74,6 +73,30 @@ impl BodyId {
 
     pub fn is_valid(self) -> bool {
         handle::is_body_valid(self.raw)
+    }
+
+    /// Enumerate all attached joints, including disabled endpoints, with a hard
+    /// allocation bound. This operation does not create owning joint handles.
+    pub fn joint_ids_bounded(self, limit: usize) -> Result<Vec<JointId>> {
+        if !self.is_valid() {
+            return Err(crate::Error::InvalidBody);
+        }
+        // GetJoints returns the number WRITTEN, not total count for capacity0.
+        // GetJointCount traverses no solver-set filter and includes disabled bodies.
+        let count = unsafe { sys::b3Body_GetJointCount(self.raw) };
+        let count = usize::try_from(count).map_err(|_| crate::Error::InvalidInput)?;
+        if count > limit || count > i32::MAX as usize {
+            return Err(crate::Error::InvalidInput);
+        }
+        let mut raw = Vec::new();
+        raw.try_reserve_exact(count)
+            .map_err(|_| crate::Error::Null)?;
+        raw.resize(count, sys::b3JointId::default());
+        let actual = unsafe { sys::b3Body_GetJoints(self.raw, raw.as_mut_ptr(), count as i32) };
+        if actual < 0 || actual as usize != count {
+            return Err(crate::Error::InvalidInput);
+        }
+        Ok(raw.into_iter().map(JointId::from_raw).collect())
     }
 
     /// Borrows this body from `world`, if the id is still valid and belongs to it.
@@ -280,6 +303,14 @@ impl ShapeId {
         handle::is_shape_valid(self.raw)
     }
 
+    /// Copy exact native geometry. This does not mutate the source shape or step its world.
+    pub fn export_query_geometry(self, max_bytes: usize) -> crate::Result<crate::QueryGeometry> {
+        if !self.is_valid() {
+            return Err(crate::Error::InvalidInput);
+        }
+        crate::query_geometry::export(self.raw, max_bytes)
+    }
+
     pub fn destroy(self, update_body_mass: bool) {
         handle::destroy_shape(self.raw, update_body_mass);
     }
@@ -367,6 +398,52 @@ pub struct JointId {
     raw: sys::b3JointId,
 }
 
+/// Immutable Distance configuration for positively classified control constraints.
+/// Reading this does not classify the joint or attest collision readiness.
+#[derive(Clone, Copy, Debug)]
+pub struct DistanceJointSnapshot {
+    pub world: WorldId,
+    pub body_a: BodyId,
+    pub body_b: BodyId,
+    pub local_frame_a: Transform,
+    pub local_frame_b: Transform,
+    pub collide_connected: bool,
+    pub constraint_hertz: f32,
+    pub constraint_damping_ratio: f32,
+    pub force_threshold: f32,
+    pub torque_threshold: f32,
+    pub length: f32,
+    pub enable_spring: bool,
+    pub lower_spring_force: f32,
+    pub upper_spring_force: f32,
+    pub hertz: f32,
+    pub damping_ratio: f32,
+    pub enable_limit: bool,
+    pub min_length: f32,
+    pub max_length: f32,
+    pub enable_motor: bool,
+    pub max_motor_force: f32,
+    pub motor_speed: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DistanceJointSnapshotError {
+    InvalidHandle,
+    WrongType,
+    InvalidMembership,
+}
+
+impl std::fmt::Display for DistanceJointSnapshotError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidHandle => "invalid distance joint handle",
+            Self::WrongType => "joint is not a distance joint",
+            Self::InvalidMembership => "distance joint endpoints do not belong to its world",
+        })
+    }
+}
+
+impl std::error::Error for DistanceJointSnapshotError {}
 impl JointId {
     pub(crate) fn from_raw(raw: sys::b3JointId) -> Self {
         Self { raw }
@@ -390,6 +467,71 @@ impl JointId {
 
     pub fn is_valid(self) -> bool {
         handle::is_joint_valid(self.raw)
+    }
+    /// Read every authored Distance setting without creating an owning handle.
+    /// Current length, forces, impulses and other solved state are excluded.
+    pub fn distance_snapshot(
+        self,
+    ) -> std::result::Result<DistanceJointSnapshot, DistanceJointSnapshotError> {
+        use DistanceJointSnapshotError::{InvalidHandle, InvalidMembership, WrongType};
+        if !self.is_valid() {
+            return Err(InvalidHandle);
+        }
+        unsafe {
+            let kind: crate::JointType = sys::b3Joint_GetType(self.raw).into();
+            if kind != crate::JointType::Distance {
+                return Err(WrongType);
+            }
+            let world = WorldId::from_raw(sys::b3Joint_GetWorld(self.raw));
+            let body_a = BodyId::from_raw(sys::b3Joint_GetBodyA(self.raw));
+            let body_b = BodyId::from_raw(sys::b3Joint_GetBodyB(self.raw));
+            if !world.is_valid() || !body_a.is_valid() || !body_b.is_valid() || body_a == body_b {
+                return Err(InvalidMembership);
+            }
+            if WorldId::from_raw(sys::b3Body_GetWorld(body_a.raw)) != world
+                || WorldId::from_raw(sys::b3Body_GetWorld(body_b.raw)) != world
+            {
+                return Err(InvalidMembership);
+            }
+            let mut constraint_hertz = 0.0;
+            let mut constraint_damping_ratio = 0.0;
+            sys::b3Joint_GetConstraintTuning(
+                self.raw,
+                &mut constraint_hertz,
+                &mut constraint_damping_ratio,
+            );
+            let mut lower_spring_force = 0.0;
+            let mut upper_spring_force = 0.0;
+            sys::b3DistanceJoint_GetSpringForceRange(
+                self.raw,
+                &mut lower_spring_force,
+                &mut upper_spring_force,
+            );
+            Ok(DistanceJointSnapshot {
+                world,
+                body_a,
+                body_b,
+                local_frame_a: sys::b3Joint_GetLocalFrameA(self.raw).into(),
+                local_frame_b: sys::b3Joint_GetLocalFrameB(self.raw).into(),
+                collide_connected: sys::b3Joint_GetCollideConnected(self.raw),
+                constraint_hertz,
+                constraint_damping_ratio,
+                force_threshold: sys::b3Joint_GetForceThreshold(self.raw),
+                torque_threshold: sys::b3Joint_GetTorqueThreshold(self.raw),
+                length: sys::b3DistanceJoint_GetLength(self.raw),
+                enable_spring: sys::b3DistanceJoint_IsSpringEnabled(self.raw),
+                lower_spring_force,
+                upper_spring_force,
+                hertz: sys::b3DistanceJoint_GetSpringHertz(self.raw),
+                damping_ratio: sys::b3DistanceJoint_GetSpringDampingRatio(self.raw),
+                enable_limit: sys::b3DistanceJoint_IsLimitEnabled(self.raw),
+                min_length: sys::b3DistanceJoint_GetMinLength(self.raw),
+                max_length: sys::b3DistanceJoint_GetMaxLength(self.raw),
+                enable_motor: sys::b3DistanceJoint_IsMotorEnabled(self.raw),
+                max_motor_force: sys::b3DistanceJoint_GetMaxMotorForce(self.raw),
+                motor_speed: sys::b3DistanceJoint_GetMotorSpeed(self.raw),
+            })
+        }
     }
 }
 
@@ -620,7 +762,27 @@ fn contact_end_event(event: &sys::b3ContactEndTouchEvent) -> ContactTouchEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BodyDef, ShapeDef};
+    use crate::{BodyDef, DistanceJointDef, RevoluteJointDef, ShapeDef};
+
+    #[test]
+    fn bounded_joint_adjacency_includes_disabled_endpoints_without_owning_handles() {
+        let world = World::new(Vec3::ZERO);
+        let a = world.create_body(BodyDef::kinematic_at(Vec3::ZERO));
+        let b = world.create_body(BodyDef::dynamic_at(Vec3::new(1.0, 0.0, 0.0)));
+        let joint = world.create_distance_joint(DistanceJointDef::new(&a, &b));
+        let id = joint.id();
+        assert!(a.id().joint_ids_bounded(0).is_err());
+        assert_eq!(a.id().joint_ids_bounded(1).unwrap(), vec![id]);
+        b.set_enabled(false);
+        assert_eq!(a.id().joint_ids_bounded(1).unwrap(), vec![id]);
+        assert_eq!(b.id().joint_ids_bounded(1).unwrap(), vec![id]);
+        assert!(joint.is_valid());
+        drop(joint);
+        assert!(a.id().joint_ids_bounded(0).unwrap().is_empty());
+        let stale = a.id();
+        drop(a);
+        assert!(stale.joint_ids_bounded(1).is_err());
+    }
 
     #[test]
     fn ids_round_trip_through_stable_bits() {
@@ -772,9 +934,191 @@ mod tests {
 
         world.step(1.0 / 60.0, 4);
 
-        assert!(world
-            .sensor_events()
-            .begins()
-            .any(|event| event.sensor.is_valid() && event.visitor.is_valid()));
+        assert!(
+            world
+                .sensor_events()
+                .begins()
+                .any(|event| event.sensor.is_valid() && event.visitor.is_valid())
+        );
+    }
+    #[test]
+    fn distance_snapshot_reads_all_authored_and_disabled_configuration() {
+        let world = World::new(Vec3::ZERO);
+        let a = world.create_body(BodyDef::kinematic_at(Vec3::ZERO));
+        let b = world.create_body(BodyDef::dynamic_at(Vec3::new(1.0, 0.0, 0.0)));
+        let mut def = DistanceJointDef::new(&a, &b);
+        def.base.local_frame_a.p = Vec3::new(0.25, 0.5, 0.75);
+        def.base.local_frame_b.p = Vec3::new(-0.25, -0.5, -0.75);
+        def.base.collide_connected = true;
+        def.base.constraint_hertz = 17.0;
+        def.base.constraint_damping_ratio = 0.75;
+        def.base.force_threshold = 123.0;
+        def.base.torque_threshold = 456.0;
+        def.length = 1.25;
+        def.enable_spring = false;
+        def.lower_spring_force = -12.0;
+        def.upper_spring_force = 34.0;
+        def.hertz = 3.0;
+        def.damping_ratio = 0.9;
+        def.enable_limit = false;
+        def.min_length = 0.5;
+        def.max_length = 2.5;
+        def.enable_motor = false;
+        def.max_motor_force = 42.0;
+        def.motor_speed = -2.0;
+        let joint = world.create_distance_joint(def);
+        let snapshot = joint.id().distance_snapshot().unwrap();
+        assert_eq!(
+            snapshot.world,
+            WorldId::from_raw(unsafe { sys::b3Body_GetWorld(a.id().raw) })
+        );
+        assert_eq!((snapshot.body_a, snapshot.body_b), (a.id(), b.id()));
+        for (actual, expected) in [
+            (snapshot.local_frame_a.p.x, def.base.local_frame_a.p.x),
+            (snapshot.local_frame_a.p.y, def.base.local_frame_a.p.y),
+            (snapshot.local_frame_a.p.z, def.base.local_frame_a.p.z),
+            (snapshot.local_frame_b.p.x, def.base.local_frame_b.p.x),
+            (snapshot.local_frame_b.p.y, def.base.local_frame_b.p.y),
+            (snapshot.local_frame_b.p.z, def.base.local_frame_b.p.z),
+            (snapshot.local_frame_a.q.s, def.base.local_frame_a.q.s),
+            (snapshot.local_frame_b.q.s, def.base.local_frame_b.q.s),
+            (snapshot.constraint_hertz, def.base.constraint_hertz),
+            (
+                snapshot.constraint_damping_ratio,
+                def.base.constraint_damping_ratio,
+            ),
+            (snapshot.force_threshold, def.base.force_threshold),
+            (snapshot.torque_threshold, def.base.torque_threshold),
+            (snapshot.length, def.length),
+            (snapshot.lower_spring_force, def.lower_spring_force),
+            (snapshot.upper_spring_force, def.upper_spring_force),
+            (snapshot.hertz, def.hertz),
+            (snapshot.damping_ratio, def.damping_ratio),
+            (snapshot.min_length, def.min_length),
+            (snapshot.max_length, def.max_length),
+            (snapshot.max_motor_force, def.max_motor_force),
+            (snapshot.motor_speed, def.motor_speed),
+        ] {
+            assert_eq!(actual.to_bits(), expected.to_bits());
+        }
+        assert!(snapshot.collide_connected);
+        assert!(!snapshot.enable_spring && !snapshot.enable_limit && !snapshot.enable_motor);
+        assert!(joint.is_valid());
+    }
+
+    #[test]
+    fn distance_snapshot_reads_native_defaults_and_clamped_zero_length() {
+        let world = World::new(Vec3::ZERO);
+        let a = world.create_body(BodyDef::kinematic_at(Vec3::ZERO));
+        let b = world.create_body(BodyDef::dynamic_at(Vec3::new(1.0, 0.0, 0.0)));
+        let mut def = DistanceJointDef::new(&a, &b);
+        def.length = 0.0;
+        let joint = world.create_distance_joint(def);
+        let snapshot = joint.id().distance_snapshot().unwrap();
+        // Creation normalizes zero lengths. Observe the actual settings, not the plan.
+        assert!(snapshot.length > 0.0);
+        assert_eq!(snapshot.length, joint.length());
+        assert_eq!(
+            (snapshot.min_length, snapshot.max_length),
+            (joint.min_length(), joint.max_length())
+        );
+        assert_eq!(snapshot.enable_spring, def.enable_spring);
+        assert_eq!(snapshot.enable_limit, def.enable_limit);
+        assert_eq!(snapshot.enable_motor, def.enable_motor);
+        assert_eq!(
+            (snapshot.lower_spring_force, snapshot.upper_spring_force),
+            (def.lower_spring_force, def.upper_spring_force)
+        );
+        assert_eq!(
+            (snapshot.hertz, snapshot.damping_ratio),
+            (def.hertz, def.damping_ratio)
+        );
+        assert_eq!(
+            (snapshot.max_motor_force, snapshot.motor_speed),
+            (def.max_motor_force, def.motor_speed)
+        );
+        assert_eq!(
+            (snapshot.constraint_hertz, snapshot.constraint_damping_ratio),
+            (def.base.constraint_hertz, def.base.constraint_damping_ratio)
+        );
+        assert_eq!(
+            (snapshot.force_threshold, snapshot.torque_threshold),
+            (def.base.force_threshold, def.base.torque_threshold)
+        );
+    }
+
+    #[test]
+    fn distance_snapshot_rereads_live_settings_without_owning_or_destroying_joint() {
+        let world = World::new(Vec3::ZERO);
+        let a = world.create_body(BodyDef::kinematic_at(Vec3::ZERO));
+        let b = world.create_body(BodyDef::dynamic_at(Vec3::new(1.0, 0.0, 0.0)));
+        let joint = world.create_distance_joint(DistanceJointDef::new(&a, &b));
+        let id = joint.id();
+        joint.set_length(1.5);
+        joint.set_spring_enabled(true);
+        joint.set_spring_force_range(-20.0, 30.0);
+        joint.set_spring_hertz(4.0);
+        joint.set_spring_damping_ratio(0.7);
+        joint.set_limit_enabled(true);
+        joint.set_length_range(0.5, 2.0);
+        joint.set_motor_enabled(true);
+        joint.set_max_motor_force(50.0);
+        joint.set_motor_speed(-3.0);
+        b.set_enabled(false);
+        for _ in 0..3 {
+            let snapshot = id.distance_snapshot().unwrap();
+            assert_eq!(snapshot.body_b, b.id());
+            assert_eq!(snapshot.length, 1.5);
+            assert!(snapshot.enable_spring && snapshot.enable_limit && snapshot.enable_motor);
+            assert_eq!(
+                (snapshot.lower_spring_force, snapshot.upper_spring_force),
+                (-20.0, 30.0)
+            );
+            assert_eq!((snapshot.hertz, snapshot.damping_ratio), (4.0, 0.7));
+            assert_eq!((snapshot.min_length, snapshot.max_length), (0.5, 2.0));
+            assert_eq!(
+                (snapshot.max_motor_force, snapshot.motor_speed),
+                (50.0, -3.0)
+            );
+            assert!(joint.is_valid());
+        }
+        drop(joint);
+        assert_eq!(
+            id.distance_snapshot().unwrap_err(),
+            DistanceJointSnapshotError::InvalidHandle
+        );
+        assert!(a.id().joint_ids_bounded(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn distance_snapshot_rejects_stale_wrong_type_and_foreign_world_handles() {
+        let world = World::new(Vec3::ZERO);
+        let other_world = World::new(Vec3::ZERO);
+        let a = world.create_body(BodyDef::dynamic_at(Vec3::ZERO));
+        let b = world.create_body(BodyDef::dynamic_at(Vec3::new(1.0, 0.0, 0.0)));
+        let joint = world.create_revolute_joint(RevoluteJointDef::new(&a, &b));
+        assert_eq!(
+            joint.id().distance_snapshot().unwrap_err(),
+            DistanceJointSnapshotError::WrongType
+        );
+        assert!(joint.is_valid());
+        let distance = world.create_distance_joint(DistanceJointDef::new(&a, &b));
+        let snapshot = distance.id().distance_snapshot().unwrap();
+        let other = other_world.create_body(BodyDef::dynamic_at(Vec3::ZERO));
+        let other_id = WorldId::from_raw(unsafe { sys::b3Body_GetWorld(other.id().raw) });
+        assert_ne!(snapshot.world, other_id);
+        assert_eq!((snapshot.body_a, snapshot.body_b), (a.id(), b.id()));
+        let mut foreign_raw = distance.id().raw;
+        foreign_raw.world0 = other.id().raw.world0;
+        let foreign = JointId::from_raw(foreign_raw);
+        assert_eq!(
+            foreign.distance_snapshot().unwrap_err(),
+            DistanceJointSnapshotError::InvalidHandle
+        );
+        assert_eq!(
+            JointId::from_bits(0).distance_snapshot().unwrap_err(),
+            DistanceJointSnapshotError::InvalidHandle
+        );
+        assert!(distance.is_valid());
     }
 }

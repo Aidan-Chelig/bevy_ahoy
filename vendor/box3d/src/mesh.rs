@@ -1,7 +1,7 @@
 use std::{
     any::Any,
-    ffi::{c_void, CString},
-    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
+    ffi::{CString, c_void},
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::Path,
     ptr,
     ptr::NonNull,
@@ -11,12 +11,12 @@ use std::{
 use box3d_sys as sys;
 
 use crate::{
+    Error, Result,
     body::Body,
     collision::{compute_height_field_aabb, compute_mesh_aabb},
     handle,
     math::{Aabb, Transform, Vec3},
-    shape::{raw_shape_def, Shape, ShapeDef},
-    Error, Result,
+    shape::{Shape, ShapeDef, raw_shape_def},
 };
 
 type CallbackPanic = Box<dyn Any + Send + 'static>;
@@ -325,6 +325,7 @@ impl HeightField {
             globalMinimumHeight: minimum,
             globalMaximumHeight: maximum,
             clockwiseWinding: false,
+            ..Default::default()
         };
         Self::from_raw(unsafe { sys::b3CreateHeightField(&def) })
     }
@@ -399,6 +400,7 @@ impl HeightField {
             globalMinimumHeight: minimum,
             globalMaximumHeight: maximum,
             clockwiseWinding: false,
+            ..Default::default()
         };
         unsafe { sys::b3DumpHeightData(&def, raw_path.as_ptr()) };
         let metadata = std::fs::metadata(path.as_ref()).map_err(|_| Error::InvalidInput)?;
@@ -620,9 +622,9 @@ fn path_to_cstring(path: impl AsRef<Path>) -> Result<CString> {
 mod tests {
     use super::*;
     use crate::{
-        overlap_height_field, overlap_mesh, ray_cast_height_field, ray_cast_mesh,
-        shape_cast_height_field, shape_cast_mesh, BodyDef, RayCastInput, ShapeCastInput,
-        ShapeProxy, Transform, World,
+        BodyDef, RayCastInput, ShapeCastInput, ShapeProxy, Transform, World, overlap_height_field,
+        overlap_mesh, ray_cast_height_field, ray_cast_mesh, shape_cast_height_field,
+        shape_cast_mesh,
     };
 
     #[test]
@@ -739,21 +741,25 @@ mod tests {
             Transform::IDENTITY,
             overlap_proxy
         ));
-        assert!(ray_cast_mesh(
-            &mesh,
-            scale,
-            RayCastInput::new(Vec3::new(-3.0, 0.0, 0.0), Vec3::new(6.0, 0.0, 0.0), 1.0),
-        )
-        .is_some());
+        assert!(
+            ray_cast_mesh(
+                &mesh,
+                scale,
+                RayCastInput::new(Vec3::new(-3.0, 0.0, 0.0), Vec3::new(6.0, 0.0, 0.0), 1.0),
+            )
+            .is_some()
+        );
 
         let cast_point = [Vec3::new(-3.0, 0.0, 0.0)];
         let cast_proxy = ShapeProxy::new(&cast_point, 0.1).unwrap();
-        assert!(shape_cast_mesh(
-            &mesh,
-            scale,
-            ShapeCastInput::new(cast_proxy, Vec3::new(6.0, 0.0, 0.0), 1.0, false),
-        )
-        .is_some());
+        assert!(
+            shape_cast_mesh(
+                &mesh,
+                scale,
+                ShapeCastInput::new(cast_proxy, Vec3::new(6.0, 0.0, 0.0), 1.0, false),
+            )
+            .is_some()
+        );
     }
 
     #[test]
@@ -766,10 +772,12 @@ mod tests {
         assert_eq!(grid.material_indices().len(), 9);
         assert_eq!(grid.flags().len(), 18);
 
-        assert!(HeightField::wave(4, 4, scale, 0.1, 0.2, false)
-            .unwrap()
-            .max_height()
-            .is_finite());
+        assert!(
+            HeightField::wave(4, 4, scale, 0.1, 0.2, false)
+                .unwrap()
+                .max_height()
+                .is_finite()
+        );
 
         let mut visited = 0;
         grid.query(
@@ -802,18 +810,22 @@ mod tests {
             Transform::IDENTITY,
             overlap_proxy
         ));
-        assert!(ray_cast_height_field(
-            &grid,
-            RayCastInput::new(Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, -2.0, 0.0), 1.0),
-        )
-        .is_some());
+        assert!(
+            ray_cast_height_field(
+                &grid,
+                RayCastInput::new(Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, -2.0, 0.0), 1.0),
+            )
+            .is_some()
+        );
 
         let cast_point = [Vec3::new(0.0, 1.0, 0.0)];
         let cast_proxy = ShapeProxy::new(&cast_point, 0.1).unwrap();
-        assert!(shape_cast_height_field(
-            &grid,
-            ShapeCastInput::new(cast_proxy, Vec3::new(0.0, -2.0, 0.0), 1.0, false),
-        )
-        .is_some());
+        assert!(
+            shape_cast_height_field(
+                &grid,
+                ShapeCastInput::new(cast_proxy, Vec3::new(0.0, -2.0, 0.0), 1.0, false),
+            )
+            .is_some()
+        );
     }
 }

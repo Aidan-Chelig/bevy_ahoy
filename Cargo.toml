@@ -48,6 +48,9 @@ getrandom = { version = "0.3", features = ["wasm_js"] }
 
 [patch.crates-io]
 box3d = { path = "vendor/box3d" }
+# Standalone tests of this vendored integration require the repository's sibling
+# box3d-sys tree for the same native geometry/inventory ABI as the root build.
+box3d-sys = { path = "../box3d-sys" }
 
 [package.metadata.bevy_cli.unstable]
 #web-multi-threading = true

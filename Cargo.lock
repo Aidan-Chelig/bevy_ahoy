@@ -2219,8 +2219,6 @@ dependencies = [
 [[package]]
 name = "box3d-sys"
 version = "0.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a05d0af85625c81ed0fb02ce759caa23d31db2cb8688d99626fb76ac20f70df"
 dependencies = [
  "bindgen",
  "cmake",

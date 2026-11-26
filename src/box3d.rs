@@ -149,7 +149,11 @@ impl Plugin for AhoyBox3dPlugin {
             )
             .add_systems(
                 self.schedule,
-                (handle_box3d_pickup_input, update_box3d_pickup_holds)
+                (
+                    handle_box3d_pickup_input,
+                    bevy_ecs::schedule::ApplyDeferred,
+                    update_box3d_pickup_holds,
+                )
                     .chain()
                     .in_set(AhoyBox3dStepSystems::ControlMutation),
             )
@@ -585,38 +589,298 @@ impl Box3dArticulatedPickupConfig {
     }
 }
 
-#[derive(Default, Resource)]
-struct Box3dPickupConstraints(HashMap<Entity, box3d::BodyId>);
+const MAX_PICKUP_CONSTRAINTS: usize = 32;
 
-/// Release native articulated pickup joints before rebuilding a physics world.
-/// Destroying each kinematic target body destroys its attached joint as well.
-pub fn clear_box3d_pickup_constraints(world: &mut World) {
-    if let Some(mut constraints) = world.get_resource_mut::<Box3dPickupConstraints>() {
-        let mut targets: Vec<_> = constraints.0.drain().map(|(_, target)| target).collect();
-        targets.sort_unstable_by_key(|target| target.to_bits());
-        for target in targets {
-            if target.is_valid() {
-                target.destroy();
-            }
+/// A bounded ownership claim published only by the native pickup constructor.
+/// Native settings must still be read independently before accepting the claim.
+#[derive(Clone, Copy, Debug)]
+pub struct Box3dPickupConstraintClaim {
+    actor: Entity,
+    held_entity: Entity,
+    serial: u64,
+    submitted: box3d::DistanceJointSnapshot,
+    joint: box3d::JointId,
+}
+
+impl Box3dPickupConstraintClaim {
+    pub fn actor(&self) -> Entity {
+        self.actor
+    }
+    pub fn held_entity(&self) -> Entity {
+        self.held_entity
+    }
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+    pub fn submitted(&self) -> box3d::DistanceJointSnapshot {
+        self.submitted
+    }
+    pub fn joint(&self) -> box3d::JointId {
+        self.joint
+    }
+
+    fn planned(
+        actor: Entity,
+        held_entity: Entity,
+        serial: u64,
+        world: box3d::WorldId,
+        target: box3d::BodyId,
+        held: box3d::BodyId,
+        joint: box3d::JointId,
+        def: &box3d::DistanceJointDef<'_, '_>,
+    ) -> Self {
+        Self {
+            actor,
+            held_entity,
+            serial,
+            joint,
+            submitted: box3d::DistanceJointSnapshot {
+                world,
+                body_a: target,
+                body_b: held,
+                local_frame_a: def.base.local_frame_a,
+                local_frame_b: def.base.local_frame_b,
+                collide_connected: def.base.collide_connected,
+                constraint_hertz: def.base.constraint_hertz,
+                constraint_damping_ratio: def.base.constraint_damping_ratio,
+                force_threshold: def.base.force_threshold,
+                torque_threshold: def.base.torque_threshold,
+                length: def.length,
+                enable_spring: def.enable_spring,
+                lower_spring_force: def.lower_spring_force,
+                upper_spring_force: def.upper_spring_force,
+                hertz: def.hertz,
+                damping_ratio: def.damping_ratio,
+                enable_limit: def.enable_limit,
+                min_length: def.min_length,
+                max_length: def.max_length,
+                enable_motor: def.enable_motor,
+                max_motor_force: def.max_motor_force,
+                motor_speed: def.motor_speed,
+            },
         }
     }
 }
 
-/// Release one actor's articulated pickup target without disturbing other actors.
-/// The held object keeps its current pose and velocity.
-pub fn release_box3d_pickup_actor(world: &mut World, actor: Entity) {
-    if let Some(mut constraints) = world.get_resource_mut::<Box3dPickupConstraints>()
-        && let Some(target) = constraints.0.remove(&actor)
-        && target.is_valid()
-    {
-        target.destroy();
+/// Pickup ownership could not be bounded or retired exactly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Box3dPickupConstraintError {
+    Capacity,
+    SerialExhausted,
+    MissingRuntime,
+    RetirementBlocked,
+}
+impl std::fmt::Display for Box3dPickupConstraintError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "pickup constraint ownership: {self:?}")
     }
+}
+impl std::error::Error for Box3dPickupConstraintError {}
+
+#[derive(Default, Resource)]
+struct Box3dPickupConstraints {
+    records: HashMap<Entity, Box3dPickupConstraintClaim>,
+    blocked: HashSet<Entity>,
+    serial: u64,
+}
+
+/// Return immutable constructor claims, not native evidence or readiness.
+/// Capacity is checked before collecting. Failed retirements remain visible.
+pub fn box3d_pickup_constraint_claims(
+    world: &World,
+    limit: usize,
+) -> Result<Vec<Box3dPickupConstraintClaim>, Box3dPickupConstraintError> {
+    let Some(constraints) = world.get_resource::<Box3dPickupConstraints>() else {
+        return Err(Box3dPickupConstraintError::RetirementBlocked);
+    };
+    if !constraints.blocked.is_empty() {
+        return Err(Box3dPickupConstraintError::RetirementBlocked);
+    }
+    if constraints.records.len() > limit || constraints.records.len() > MAX_PICKUP_CONSTRAINTS {
+        return Err(Box3dPickupConstraintError::Capacity);
+    }
+    let mut claims: Vec<_> = constraints.records.values().copied().collect();
+    claims.sort_unstable_by_key(|claim| claim.serial);
+    Ok(claims)
+}
+
+fn pickup_recipe_matches(a: box3d::DistanceJointSnapshot, b: box3d::DistanceJointSnapshot) -> bool {
+    a.world == b.world
+        && a.body_a == b.body_a
+        && a.body_b == b.body_b
+        && a.local_frame_a == b.local_frame_a
+        && a.local_frame_b == b.local_frame_b
+        && a.collide_connected == b.collide_connected
+        && a.constraint_hertz == b.constraint_hertz
+        && a.constraint_damping_ratio == b.constraint_damping_ratio
+        && a.force_threshold == b.force_threshold
+        && a.torque_threshold == b.torque_threshold
+        && a.length == b.length
+        && a.enable_spring == b.enable_spring
+        && a.lower_spring_force == b.lower_spring_force
+        && a.upper_spring_force == b.upper_spring_force
+        && a.hertz == b.hertz
+        && a.damping_ratio == b.damping_ratio
+        && a.enable_limit == b.enable_limit
+        && a.min_length == b.min_length
+        && a.max_length == b.max_length
+        && a.enable_motor == b.enable_motor
+        && a.max_motor_force == b.max_motor_force
+        && a.motor_speed == b.motor_speed
+}
+
+impl Box3dPickupConstraints {
+    fn reserve_serial(&mut self) -> Result<u64, Box3dPickupConstraintError> {
+        if !self.blocked.is_empty() {
+            return Err(Box3dPickupConstraintError::RetirementBlocked);
+        }
+        if self.records.len() >= MAX_PICKUP_CONSTRAINTS {
+            return Err(Box3dPickupConstraintError::Capacity);
+        }
+        self.serial = self
+            .serial
+            .checked_add(1)
+            .ok_or(Box3dPickupConstraintError::SerialExhausted)?;
+        Ok(self.serial)
+    }
+
+    fn graph_current(claim: &Box3dPickupConstraintClaim, runtime: &Box3dRuntime) -> bool {
+        let expected = claim.submitted;
+        if runtime.world().id() != expected.world
+            || !expected.body_a.is_valid()
+            || expected.body_a.body_type() != box3d::BodyType::Kinematic
+            || runtime.body_entity(expected.body_a).is_some()
+        {
+            return false;
+        }
+        let Some(target) = expected.body_a.in_world(runtime.world()) else {
+            return false;
+        };
+        target.shape_count() == 0
+            && expected
+                .body_a
+                .joint_ids_bounded(1)
+                .is_ok_and(|ids| ids == [claim.joint])
+            && claim
+                .joint
+                .distance_snapshot()
+                .is_ok_and(|actual| pickup_recipe_matches(expected, actual))
+    }
+
+    /// Never destroy a mismatching graph or discard its ownership record.
+    fn retire(
+        &mut self,
+        actor: Entity,
+        runtime: &Box3dRuntime,
+    ) -> Result<(), Box3dPickupConstraintError> {
+        let Some(claim) = self.records.get(&actor).copied() else {
+            return Ok(());
+        };
+        let target = claim.submitted.body_a;
+        let result = (|| {
+            if !target.is_valid() && !claim.joint.is_valid() {
+                return Ok(());
+            }
+            if runtime.world().id() != claim.submitted.world
+                || !target.is_valid()
+                || target.body_type() != box3d::BodyType::Kinematic
+                || runtime.body_entity(target).is_some()
+            {
+                return Err(Box3dPickupConstraintError::RetirementBlocked);
+            }
+            let body = target
+                .in_world(runtime.world())
+                .ok_or(Box3dPickupConstraintError::RetirementBlocked)?;
+            if body.shape_count() != 0 {
+                return Err(Box3dPickupConstraintError::RetirementBlocked);
+            }
+            let attached = target
+                .joint_ids_bounded(1)
+                .map_err(|_| Box3dPickupConstraintError::RetirementBlocked)?;
+            if claim.joint.is_valid() {
+                if !Self::graph_current(&claim, runtime) {
+                    return Err(Box3dPickupConstraintError::RetirementBlocked);
+                }
+            } else if !attached.is_empty() {
+                return Err(Box3dPickupConstraintError::RetirementBlocked);
+            }
+            target.destroy();
+            if target.is_valid() || claim.joint.is_valid() {
+                return Err(Box3dPickupConstraintError::RetirementBlocked);
+            }
+            Ok(())
+        })();
+        if result.is_ok() {
+            self.records.remove(&actor);
+            self.blocked.remove(&actor);
+        } else {
+            self.blocked.insert(actor);
+        }
+        result
+    }
+}
+
+fn clear_pickup_holding(world: &mut World, actor: Entity) {
     if let Ok(mut entity) = world.get_entity_mut(actor) {
         entity.remove::<Box3dHolding>();
         if let Some(mut state) = entity.get_mut::<Box3dCharacterControllerState>() {
             state.held_body = None;
         }
     }
+}
+
+/// Retire native pickup targets before replacing the runtime. On failure the
+/// caller must retain the old runtime; the ownership record is not discarded.
+pub fn clear_box3d_pickup_constraints(world: &mut World) -> Result<(), Box3dPickupConstraintError> {
+    if !world.contains_resource::<Box3dPickupConstraints>() {
+        return Ok(());
+    }
+    world.resource_scope(|world, mut constraints: Mut<Box3dPickupConstraints>| {
+        if constraints.records.is_empty() {
+            return Ok(());
+        }
+        let runtime = world
+            .get_non_send::<Box3dRuntime>()
+            .ok_or(Box3dPickupConstraintError::MissingRuntime)?;
+        let mut actors: Vec<_> = constraints
+            .records
+            .values()
+            .map(|claim| (claim.serial, claim.actor))
+            .collect();
+        actors.sort_unstable_by_key(|(serial, _)| *serial);
+        let mut result = Ok(());
+        let mut retired = Vec::new();
+        for (_, actor) in actors {
+            match constraints.retire(actor, runtime) {
+                Ok(()) => retired.push(actor),
+                Err(error) => result = Err(error),
+            }
+        }
+        for actor in retired {
+            clear_pickup_holding(world, actor);
+        }
+        result
+    })
+}
+
+/// Release one actor's owned target and joint without changing held body motion.
+pub fn release_box3d_pickup_actor(
+    world: &mut World,
+    actor: Entity,
+) -> Result<(), Box3dPickupConstraintError> {
+    if world.contains_resource::<Box3dPickupConstraints>() {
+        world.resource_scope(|world, mut constraints: Mut<Box3dPickupConstraints>| {
+            if !constraints.records.contains_key(&actor) {
+                return Ok(());
+            }
+            let runtime = world
+                .get_non_send::<Box3dRuntime>()
+                .ok_or(Box3dPickupConstraintError::MissingRuntime)?;
+            constraints.retire(actor, runtime)
+        })?;
+    }
+    clear_pickup_holding(world, actor);
+    Ok(())
 }
 
 /// Debug points for the active pickup ray and spring target.
@@ -1188,7 +1452,12 @@ fn handle_box3d_pickup_input(
                 if state.noclip {
                     continue;
                 }
-                if holding.is_some() {
+                // Commands publish Holding later; synchronous state and ownership
+                // also prevent repeated Pull messages from overwriting a target.
+                if holding.is_some()
+                    || state.held_body.is_some()
+                    || constraints.records.contains_key(&input.actor)
+                {
                     continue;
                 }
                 let ray_origin = box3d_pickup_eye_position(transform, controller, &state);
@@ -1211,9 +1480,15 @@ fn handle_box3d_pickup_input(
                 debug.hit_point = Some(hit_point);
                 debug.target_point = Some(hit_point);
                 if let Ok(articulated) = articulated_bodies.get(body_entity) {
-                    let target = runtime
+                    let Ok(serial) = constraints.reserve_serial() else {
+                        continue;
+                    };
+                    let Ok(target) = runtime
                         .world()
-                        .create_body(box3d::BodyDef::kinematic_at(to_box3d_vec3(hit_point)));
+                        .try_create_body(box3d::BodyDef::kinematic_at(to_box3d_vec3(hit_point)))
+                    else {
+                        continue;
+                    };
                     let target_id = target.id();
                     let Some(held_body) = body.in_world(runtime.world()) else {
                         continue;
@@ -1233,14 +1508,31 @@ fn handle_box3d_pickup_input(
                     joint_def.upper_spring_force = max_force;
                     // Keep the planned settings equal to the submitted recipe.
                     // On failure the owned target is dropped before publication.
-                    if joint_def.normalize_lengths().is_err() {
+                    if joint_def.normalize_lengths().is_err()
+                        || ![joint_def.hertz, joint_def.damping_ratio, max_force]
+                            .into_iter()
+                            .all(f32::is_finite)
+                    {
                         continue;
                     }
-                    let joint = runtime.world().create_distance_joint(joint_def);
-                    // The native world owns these handles for the pickup.
+                    let mut claim = Box3dPickupConstraintClaim::planned(
+                        input.actor,
+                        body_entity,
+                        serial,
+                        runtime.world().id(),
+                        target_id,
+                        body,
+                        box3d::JointId::from_bits(0),
+                        &joint_def,
+                    );
+                    let Ok(joint) = runtime.world().try_create_distance_joint(joint_def) else {
+                        continue;
+                    };
+                    claim.joint = joint.id();
+                    constraints.records.insert(input.actor, claim);
+                    // The private record owns both handles after publication.
                     std::mem::forget(joint);
                     std::mem::forget(target);
-                    constraints.0.insert(input.actor, target_id);
                 }
                 commands.entity(input.actor).insert(Box3dHolding {
                     body: body_entity,
@@ -1257,17 +1549,48 @@ fn handle_box3d_pickup_input(
                 let Some(holding) = holding else {
                     continue;
                 };
+                // Capture the endpoint before retiring its ownership record. ECS
+                // Holding and mutable runtime lookup tables are not native identity.
+                let throw_body = if let Some(claim) = constraints.records.get(&input.actor) {
+                    let expected = claim.submitted;
+                    if claim.actor != input.actor
+                        || holding.body != claim.held_entity
+                        || state.held_body != Some(claim.held_entity)
+                        || runtime.world().id() != expected.world
+                        || runtime.body(claim.held_entity) != Some(expected.body_b)
+                        || runtime.body_entity(expected.body_b) != Some(claim.held_entity)
+                        || !expected.body_b.is_valid()
+                        || expected.body_b.in_world(runtime.world()).is_none()
+                        || expected.body_b.body_type() != box3d::BodyType::Dynamic
+                    {
+                        continue;
+                    }
+                    expected.body_b
+                } else {
+                    // Ordinary force-held props keep their existing behavior.
+                    if state.held_body != Some(holding.body)
+                        || articulated_bodies.get(holding.body).is_ok()
+                    {
+                        continue;
+                    }
+                    let Some(body) = runtime.body(holding.body) else {
+                        continue;
+                    };
+                    if !body.is_valid()
+                        || body.in_world(runtime.world()).is_none()
+                        || body.body_type() != box3d::BodyType::Dynamic
+                    {
+                        continue;
+                    }
+                    body
+                };
                 let ray_direction = box3d_pickup_forward(look);
-                if let Some(target) = constraints.0.remove(&input.actor)
-                    && target.is_valid()
-                {
-                    target.destroy();
+                if constraints.retire(input.actor, &runtime).is_err() {
+                    continue;
                 }
-                if input.action == Box3dPickupAction::Throw
-                    && let Some(body) = runtime.body(holding.body)
-                    && body.is_valid()
-                {
-                    body.set_linear_velocity(to_box3d_vec3(ray_direction * actor.throw_speed));
+                if input.action == Box3dPickupAction::Throw {
+                    throw_body
+                        .set_linear_velocity(to_box3d_vec3(ray_direction * actor.throw_speed));
                 }
                 commands.entity(input.actor).remove::<Box3dHolding>();
                 debug.hit_point = None;
@@ -1279,9 +1602,11 @@ fn handle_box3d_pickup_input(
 }
 
 fn update_box3d_pickup_holds(
+    mut commands: Commands,
     runtime: NonSend<Box3dRuntime>,
     time: Res<Time>,
     mut constraints: ResMut<Box3dPickupConstraints>,
+    articulated_bodies: Query<&Box3dArticulatedPickup>,
     actors: Query<(
         Entity,
         &Box3dPickupActor,
@@ -1293,24 +1618,48 @@ fn update_box3d_pickup_holds(
     )>,
     mut debug: ResMut<Box3dPickupDebugState>,
 ) {
-    let delta = time.delta_secs();
-    if delta <= 0.0 {
-        return;
+    // Ownership cleanup is independent of elapsed simulation time.
+    let mut stale: Vec<_> = constraints
+        .records
+        .iter()
+        .filter_map(|(actor, claim)| {
+            let current = actors
+                .get(*actor)
+                .is_ok_and(|(_, _, _, _, _, state, holding)| {
+                    !state.noclip
+                        && holding.body == claim.held_entity
+                        && state.held_body == Some(claim.held_entity)
+                        && runtime.body(claim.held_entity) == Some(claim.submitted.body_b)
+                        && claim.submitted.body_b.is_valid()
+                        && claim.submitted.body_b.body_type() == box3d::BodyType::Dynamic
+                        && runtime.body_entity(claim.submitted.body_b) == Some(claim.held_entity)
+                        && articulated_bodies.get(claim.held_entity).is_ok()
+                        && Box3dPickupConstraints::graph_current(claim, &runtime)
+                });
+            (!current).then_some((claim.serial, *actor))
+        })
+        .collect();
+    stale.sort_unstable_by_key(|(serial, _)| *serial);
+    let mut retired = HashSet::new();
+    for (_, actor) in stale {
+        if constraints.retire(actor, &runtime).is_ok() {
+            retired.insert(actor);
+            commands.queue(move |world: &mut World| clear_pickup_holding(world, actor));
+        }
     }
-    let active_actors: HashSet<_> = actors.iter().map(|values| values.0).collect();
-    if active_actors.is_empty() {
+    if actors.is_empty() {
         debug.hit_point = None;
         debug.target_point = None;
     }
-    constraints.0.retain(|actor, target| {
-        let keep = active_actors.contains(actor) && target.is_valid();
-        if !keep && target.is_valid() {
-            target.destroy();
-        }
-        keep
-    });
+    let delta = time.delta_secs();
+    if !delta.is_finite() || delta <= 0.0 {
+        return;
+    }
     for (actor_entity, actor, transform, look, controller, state, holding) in &actors {
-        if state.noclip {
+        if state.noclip
+            || retired.contains(&actor_entity)
+            || constraints.blocked.contains(&actor_entity)
+        {
             continue;
         }
         let Some(body) = runtime.body(holding.body) else {
@@ -1322,15 +1671,17 @@ fn update_box3d_pickup_holds(
         let target = box3d_pickup_eye_position(transform, controller, state)
             + box3d_pickup_forward(look) * actor.preferred_distance.max(0.0);
         debug.target_point = Some(target);
-        if let Some(target_body) = constraints.0.get(&actor_entity).copied()
-            && target_body.is_valid()
-        {
-            target_body.set_target_transform(
+        if let Some(claim) = constraints.records.get(&actor_entity) {
+            claim.submitted.body_a.set_target_transform(
                 box3d::Transform::new(to_box3d_vec3(target), box3d::Quat::IDENTITY),
                 delta,
                 true,
             );
         } else {
+            // A missing articulated graph never authorizes force-hold fallback.
+            if articulated_bodies.get(holding.body).is_ok() {
+                continue;
+            }
             let Some(body_transform) = body.transform() else {
                 continue;
             };
@@ -3820,37 +4171,352 @@ mod tests {
             "native step did not follow checkpoint"
         );
     }
-    #[test]
-    fn clearing_pickup_constraints_releases_only_native_targets() {
-        let runtime = Box3dRuntime::new(AhoyBox3dConfig::default());
-        let unrelated = runtime
-            .world
-            .create_body(box3d::BodyDef::dynamic_at(box3d::Vec3::ZERO));
-        let mut targets = Vec::new();
-        for _ in 0..3 {
-            let target = runtime
-                .world
-                .create_body(box3d::BodyDef::kinematic_at(box3d::Vec3::ZERO));
-            targets.push(target.id());
-            std::mem::forget(target);
-        }
-        // Teardown may encounter a target whose held body was already removed.
-        targets[2].destroy();
-        let mut world = World::new();
-        world.insert_resource(Box3dPickupConstraints(
-            targets
-                .iter()
-                .enumerate()
-                .map(|(index, target)| (Entity::from_bits(100 + index as u64), *target))
-                .collect(),
-        ));
+    #[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+    struct PickupTestStep;
 
-        clear_box3d_pickup_constraints(&mut world);
-        assert!(world.resource::<Box3dPickupConstraints>().0.is_empty());
-        assert!(targets.iter().all(|target| !target.is_valid()));
-        assert!(unrelated.id().is_valid());
-        clear_box3d_pickup_constraints(&mut world);
-        assert!(unrelated.id().is_valid());
+    fn pickup_test_app() -> (bevy_app::App, Entity, Entity) {
+        let mut app = bevy_app::App::new();
+        app.init_resource::<Box3dPickupConstraints>()
+            .init_resource::<Box3dArticulatedPickupConfig>()
+            .init_resource::<Box3dPickupDebugState>()
+            .insert_resource(Time::<()>::default())
+            .add_message::<Box3dPickupInput>()
+            .add_systems(
+                PickupTestStep,
+                (
+                    handle_box3d_pickup_input,
+                    bevy_ecs::schedule::ApplyDeferred,
+                    update_box3d_pickup_holds,
+                    bevy_ecs::schedule::ApplyDeferred,
+                )
+                    .chain(),
+            );
+        let controller = Box3dCharacterController::default();
+        let state = Box3dCharacterControllerState::default();
+        let origin = box3d_pickup_eye_position(&Transform::default(), &controller, &state);
+        let direction = box3d_pickup_forward(&CharacterLook::default());
+        let actor = app
+            .world_mut()
+            .spawn((Box3dPickupActor::default(), controller, state))
+            .id();
+        let held = app
+            .world_mut()
+            .spawn(Box3dArticulatedPickup::default())
+            .id();
+        let mut runtime = Box3dRuntime::new(AhoyBox3dConfig {
+            gravity: Vec3::ZERO,
+            ..Default::default()
+        });
+        let body = runtime
+            .world()
+            .create_body(box3d::BodyDef::dynamic_at(to_box3d_vec3(
+                origin + direction * 2.0,
+            )));
+        let shape = body.create_box(
+            box3d::Vec3::new(0.25, 0.25, 0.25),
+            box3d::ShapeDef::default(),
+        );
+        let body_id = body.id();
+        let shape_id = shape.id();
+        std::mem::forget(shape);
+        std::mem::forget(body);
+        runtime.register_body_id(held, body_id);
+        runtime.register_shape_id(held, held, shape_id);
+        app.world_mut().insert_non_send_resource(runtime);
+        (app, actor, held)
+    }
+
+    fn pickup_input(app: &mut bevy_app::App, actor: Entity, action: Box3dPickupAction) {
+        app.world_mut()
+            .write_message(Box3dPickupInput { actor, action });
+        app.world_mut().run_schedule(PickupTestStep);
+    }
+
+    fn pickup_claim(app: &bevy_app::App) -> Box3dPickupConstraintClaim {
+        let claims = box3d_pickup_constraint_claims(app.world(), 1).unwrap();
+        assert_eq!(claims.len(), 1);
+        claims[0]
+    }
+
+    #[test]
+    fn pickup_publishes_bounded_normalized_recipe_without_overwriting_owner() {
+        let (mut app, actor, held) = pickup_test_app();
+        app.edit_schedule(PickupTestStep, |schedule| {
+            schedule.set_build_settings(bevy_ecs::schedule::ScheduleBuildSettings {
+                auto_insert_apply_deferred: false,
+                ..Default::default()
+            });
+        });
+        // Two messages before command application must still produce one graph.
+        app.world_mut().write_message(Box3dPickupInput {
+            actor,
+            action: Box3dPickupAction::Pull,
+        });
+        pickup_input(&mut app, actor, Box3dPickupAction::Pull);
+        let claim = pickup_claim(&app);
+        assert_eq!(claim.actor(), actor);
+        assert_eq!(claim.held_entity(), held);
+        assert!(claim.serial() > 0);
+        let actual = claim.joint().distance_snapshot().unwrap();
+        assert!(pickup_recipe_matches(claim.submitted(), actual));
+        assert!(actual.length > 0.0);
+        assert_eq!(app.world().get::<Box3dHolding>(actor).unwrap().body, held);
+        assert_eq!(
+            box3d_pickup_constraint_claims(app.world(), 0).unwrap_err(),
+            Box3dPickupConstraintError::Capacity
+        );
+        pickup_input(&mut app, actor, Box3dPickupAction::Pull);
+        assert_eq!(pickup_claim(&app).joint(), claim.joint());
+        assert_eq!(pickup_claim(&app).serial(), claim.serial());
+    }
+
+    #[test]
+    fn throw_rejects_holding_retargeted_to_unrelated_entity() {
+        let (mut app, actor, _) = pickup_test_app();
+        pickup_input(&mut app, actor, Box3dPickupAction::Pull);
+        let claim = pickup_claim(&app);
+        let unrelated = app.world_mut().spawn_empty().id();
+        let unrelated_body = {
+            let runtime = app.world().non_send_resource::<Box3dRuntime>();
+            let body = runtime
+                .world()
+                .create_body(box3d::BodyDef::dynamic_at(box3d::Vec3::ZERO));
+            let id = body.id();
+            std::mem::forget(body);
+            id
+        };
+        app.world_mut()
+            .non_send_resource_mut::<Box3dRuntime>()
+            .register_body_id(unrelated, unrelated_body);
+        app.world_mut().get_mut::<Box3dHolding>(actor).unwrap().body = unrelated;
+        app.world_mut()
+            .get_mut::<Box3dCharacterControllerState>(actor)
+            .unwrap()
+            .held_body = Some(unrelated);
+        let before = unrelated_body.linear_velocity();
+        let original_before = claim.submitted().body_b.linear_velocity();
+        pickup_input(&mut app, actor, Box3dPickupAction::Throw);
+        assert_eq!(unrelated_body.linear_velocity(), before);
+        assert_eq!(claim.submitted().body_b.linear_velocity(), original_before);
+        assert!(!claim.submitted().body_a.is_valid());
+        assert!(!claim.joint().is_valid());
+    }
+
+    #[test]
+    fn throw_rejects_replaced_native_mapping_for_same_held_entity() {
+        let (mut app, actor, held) = pickup_test_app();
+        pickup_input(&mut app, actor, Box3dPickupAction::Pull);
+        let claim = pickup_claim(&app);
+        let replacement = {
+            let runtime = app.world().non_send_resource::<Box3dRuntime>();
+            let body = runtime
+                .world()
+                .create_body(box3d::BodyDef::dynamic_at(box3d::Vec3::ZERO));
+            let id = body.id();
+            std::mem::forget(body);
+            id
+        };
+        app.world_mut()
+            .non_send_resource_mut::<Box3dRuntime>()
+            .register_body_id(held, replacement);
+        let before = replacement.linear_velocity();
+        let original_before = claim.submitted().body_b.linear_velocity();
+        pickup_input(&mut app, actor, Box3dPickupAction::Throw);
+        assert_eq!(replacement.linear_velocity(), before);
+        assert_eq!(claim.submitted().body_b.linear_velocity(), original_before);
+        assert!(!claim.submitted().body_a.is_valid());
+        assert!(!claim.joint().is_valid());
+    }
+
+    #[test]
+    fn pickup_drop_throw_release_and_clear_retire_exact_owned_graph() {
+        for mode in 0..4 {
+            let (mut app, actor, held) = pickup_test_app();
+            pickup_input(&mut app, actor, Box3dPickupAction::Pull);
+            let claim = pickup_claim(&app);
+            let held_body = claim.submitted().body_b;
+            match mode {
+                0 => pickup_input(&mut app, actor, Box3dPickupAction::Drop),
+                1 => pickup_input(&mut app, actor, Box3dPickupAction::Throw),
+                2 => release_box3d_pickup_actor(app.world_mut(), actor).unwrap(),
+                _ => clear_box3d_pickup_constraints(app.world_mut()).unwrap(),
+            }
+            assert!(!claim.submitted().body_a.is_valid());
+            assert!(!claim.joint().is_valid());
+            assert!(held_body.is_valid());
+            assert_eq!(
+                app.world().non_send_resource::<Box3dRuntime>().body(held),
+                Some(held_body)
+            );
+            assert!(
+                box3d_pickup_constraint_claims(app.world(), 0)
+                    .unwrap()
+                    .is_empty()
+            );
+            clear_box3d_pickup_constraints(app.world_mut()).unwrap();
+        }
+    }
+
+    #[test]
+    fn stale_pickup_ownership_retires_at_zero_delta() {
+        for mode in 0..5 {
+            let (mut app, actor, held) = pickup_test_app();
+            pickup_input(&mut app, actor, Box3dPickupAction::Pull);
+            let claim = pickup_claim(&app);
+            match mode {
+                0 => {
+                    app.world_mut().despawn(actor);
+                }
+                1 => {
+                    app.world_mut().entity_mut(actor).remove::<Box3dHolding>();
+                }
+                2 => {
+                    claim.submitted().body_b.destroy();
+                }
+                3 => {
+                    app.world_mut()
+                        .entity_mut(held)
+                        .remove::<Box3dArticulatedPickup>();
+                }
+                _ => {
+                    let replacement = {
+                        let runtime = app.world().non_send_resource::<Box3dRuntime>();
+                        let body = runtime
+                            .world()
+                            .create_body(box3d::BodyDef::dynamic_at(box3d::Vec3::ZERO));
+                        let id = body.id();
+                        std::mem::forget(body);
+                        id
+                    };
+                    app.world_mut()
+                        .non_send_resource_mut::<Box3dRuntime>()
+                        .register_body_id(held, replacement);
+                }
+            }
+            app.world_mut().run_schedule(PickupTestStep);
+            assert!(!claim.submitted().body_a.is_valid());
+            assert!(!claim.joint().is_valid());
+            assert!(
+                box3d_pickup_constraint_claims(app.world(), 0)
+                    .unwrap()
+                    .is_empty()
+            );
+            if mode != 0 {
+                assert!(app.world().get::<Box3dHolding>(actor).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn pickup_retirement_refuses_extra_native_edges_and_preserves_claim() {
+        let (mut app, actor, _) = pickup_test_app();
+        pickup_input(&mut app, actor, Box3dPickupAction::Pull);
+        let claim = pickup_claim(&app);
+        let extra = {
+            let runtime = app.world().non_send_resource::<Box3dRuntime>();
+            let target = claim.submitted().body_a.in_world(runtime.world()).unwrap();
+            let held = claim.submitted().body_b.in_world(runtime.world()).unwrap();
+            let joint = runtime
+                .world()
+                .create_distance_joint(box3d::DistanceJointDef::new(&target, &held));
+            let id = joint.id();
+            std::mem::forget(joint);
+            id
+        };
+        assert_eq!(
+            release_box3d_pickup_actor(app.world_mut(), actor),
+            Err(Box3dPickupConstraintError::RetirementBlocked)
+        );
+        assert!(
+            claim.submitted().body_a.is_valid() && claim.joint().is_valid() && extra.is_valid()
+        );
+        assert!(app.world().get::<Box3dHolding>(actor).is_some());
+        assert_eq!(
+            box3d_pickup_constraint_claims(app.world(), 32).unwrap_err(),
+            Box3dPickupConstraintError::RetirementBlocked
+        );
+        assert_eq!(
+            app.world_mut()
+                .resource_mut::<Box3dPickupConstraints>()
+                .reserve_serial(),
+            Err(Box3dPickupConstraintError::RetirementBlocked)
+        );
+        // Removing the held endpoint removes both joints; exact retirement can retry.
+        claim.submitted().body_b.destroy();
+        clear_box3d_pickup_constraints(app.world_mut()).unwrap();
+        assert!(!claim.submitted().body_a.is_valid());
+        assert!(!extra.is_valid());
+    }
+
+    #[test]
+    fn pickup_serial_and_claim_capacity_fail_without_native_allocation() {
+        let mut constraints = Box3dPickupConstraints::default();
+        constraints.serial = u64::MAX;
+        assert_eq!(
+            constraints.reserve_serial(),
+            Err(Box3dPickupConstraintError::SerialExhausted)
+        );
+        let (mut app, actor, _) = pickup_test_app();
+        app.world_mut()
+            .resource_mut::<Box3dPickupConstraints>()
+            .serial = u64::MAX;
+        pickup_input(&mut app, actor, Box3dPickupAction::Pull);
+        assert!(app.world().get::<Box3dHolding>(actor).is_none());
+        assert!(
+            box3d_pickup_constraint_claims(app.world(), 0)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn pickup_failure_drops_unpublished_target_and_claim_keeps_submitted_recipe() {
+        let (mut app, actor, _) = pickup_test_app();
+        app.world_mut()
+            .resource_mut::<Box3dArticulatedPickupConfig>()
+            .spring_hz = f32::INFINITY;
+        pickup_input(&mut app, actor, Box3dPickupAction::Pull);
+        assert!(
+            box3d_pickup_constraint_claims(app.world(), 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(app.world().get::<Box3dHolding>(actor).is_none());
+        let counters = app
+            .world()
+            .non_send_resource::<Box3dRuntime>()
+            .world()
+            .counters();
+        assert_eq!((counters.body_count, counters.joint_count), (1, 0));
+        app.world_mut()
+            .insert_resource(Box3dArticulatedPickupConfig::default());
+        pickup_input(&mut app, actor, Box3dPickupAction::Pull);
+        let claim = pickup_claim(&app);
+        app.world_mut()
+            .resource_mut::<Box3dArticulatedPickupConfig>()
+            .spring_hz = 100.0;
+        assert_eq!(
+            pickup_claim(&app).submitted().hertz,
+            claim.submitted().hertz
+        );
+        clear_box3d_pickup_constraints(app.world_mut()).unwrap();
+    }
+
+    #[test]
+    fn pickup_retirement_refuses_foreign_runtime_without_destroying_either_world() {
+        let (mut app, actor, _) = pickup_test_app();
+        pickup_input(&mut app, actor, Box3dPickupAction::Pull);
+        let claim = pickup_claim(&app);
+        let other = Box3dRuntime::new(AhoyBox3dConfig::default());
+        assert_ne!(other.world().id(), claim.submitted().world);
+        let result = app
+            .world_mut()
+            .resource_mut::<Box3dPickupConstraints>()
+            .retire(actor, &other);
+        assert_eq!(result, Err(Box3dPickupConstraintError::RetirementBlocked));
+        assert!(claim.submitted().body_a.is_valid() && claim.joint().is_valid());
+        assert_eq!(other.world().counters().body_count, 0);
+        clear_box3d_pickup_constraints(app.world_mut()).unwrap();
     }
 
     #[test]
