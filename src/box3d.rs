@@ -1124,6 +1124,13 @@ fn max_stopwatch() -> Stopwatch {
     watch
 }
 
+/// Failure to inspect the complete pair of raw body-registration maps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyRegistrationScanError {
+    /// The combined raw map lengths overflow or exceed the supplied scan limit.
+    CapacityExceeded,
+}
+
 /// Non-send runtime resource containing the native Box3D world.
 pub struct Box3dRuntime {
     world: box3d::World,
@@ -1156,6 +1163,50 @@ impl Box3dRuntime {
     /// Immutable handles for externally registered bodies as well as Ahoy primitives.
     pub fn registered_bodies(&self) -> impl Iterator<Item = (Entity, box3d::BodyId)> + '_ {
         self.bodies.iter().map(|(entity, body)| (*entity, *body))
+    }
+
+    /// Checks that the selected entity/body pair is present in both body maps,
+    /// with no other row in either map referring to that entity or full body ID.
+    ///
+    /// The combined raw map lengths are checked before inspecting any rows.
+    /// Missing or conflicting registrations return `Ok(false)`. Comparisons use
+    /// full entity and body IDs, including stale registrations, without native
+    /// reads, allocation, or mutation. This proves selected body-table uniqueness
+    /// only, not native liveness, global consistency, shape ownership, or recipes.
+    pub fn has_unique_body_registration(
+        &self,
+        entity: Entity,
+        body: box3d::BodyId,
+        scan_limit: usize,
+    ) -> Result<bool, BodyRegistrationScanError> {
+        let rows = self
+            .bodies
+            .len()
+            .checked_add(self.body_entities.len())
+            .ok_or(BodyRegistrationScanError::CapacityExceeded)?;
+        if rows > scan_limit {
+            return Err(BodyRegistrationScanError::CapacityExceeded);
+        }
+
+        let mut forward_present = false;
+        for (&registered_entity, &registered_body) in &self.bodies {
+            if registered_entity == entity || registered_body == body {
+                if registered_entity != entity || registered_body != body {
+                    return Ok(false);
+                }
+                forward_present = true;
+            }
+        }
+        let mut reverse_present = false;
+        for (&registered_bits, &registered_entity) in &self.body_entities {
+            if registered_bits == body.to_bits() || registered_entity == entity {
+                if registered_bits != body.to_bits() || registered_entity != entity {
+                    return Ok(false);
+                }
+                reverse_present = true;
+            }
+        }
+        Ok(forward_present && reverse_present)
     }
 
     /// Own copied collision until after this runtime's native world has been destroyed.
@@ -4114,6 +4165,177 @@ fn validate_box3d_velocity(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unique_body_registration_requires_both_maps_and_complete_budget() {
+        let mut runtime = Box3dRuntime::new(AhoyBox3dConfig::default());
+        let entity = Entity::from_bits(7);
+        let body = box3d::BodyId::from_bits(0);
+        let over_budget = Err(BodyRegistrationScanError::CapacityExceeded);
+        assert_eq!(
+            runtime.has_unique_body_registration(entity, body, 0),
+            Ok(false)
+        );
+
+        runtime.bodies.insert(entity, body);
+        assert_eq!(
+            runtime.has_unique_body_registration(entity, body, 0),
+            over_budget
+        );
+        assert_eq!(
+            runtime.has_unique_body_registration(entity, body, 1),
+            Ok(false)
+        );
+        runtime.bodies.clear();
+        runtime.body_entities.insert(body.to_bits(), entity);
+        assert_eq!(
+            runtime.has_unique_body_registration(entity, body, 0),
+            over_budget
+        );
+        assert_eq!(
+            runtime.has_unique_body_registration(entity, body, 1),
+            Ok(false)
+        );
+
+        runtime.bodies.insert(entity, body);
+        assert_eq!(
+            runtime.has_unique_body_registration(entity, body, 1),
+            over_budget
+        );
+        assert_eq!(
+            runtime.has_unique_body_registration(entity, body, 2),
+            Ok(true)
+        );
+        assert_eq!(
+            runtime.has_unique_body_registration(entity, body, usize::MAX),
+            Ok(true)
+        );
+        let absent = Entity::from_bits(8);
+        assert_eq!(
+            runtime.has_unique_body_registration(absent, body, 1),
+            over_budget
+        );
+        assert_eq!(
+            runtime.has_unique_body_registration(absent, body, 2),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn unique_body_registration_rejects_private_touching_aliases() {
+        let entity = Entity::from_bits(7);
+        let other_entity = Entity::from_bits(8);
+        let body = box3d::BodyId::from_bits(0);
+        let other_body = box3d::BodyId::from_bits(u64::MAX);
+        for alias in 0..4 {
+            let mut runtime = Box3dRuntime::new(AhoyBox3dConfig::default());
+            runtime.register_body_id(entity, body);
+            match alias {
+                0 => {
+                    runtime.bodies.insert(other_entity, body);
+                }
+                1 => {
+                    runtime.bodies.insert(entity, other_body);
+                }
+                2 => {
+                    runtime.body_entities.insert(other_body.to_bits(), entity);
+                }
+                3 => {
+                    runtime.body_entities.insert(body.to_bits(), other_entity);
+                }
+                _ => unreachable!(),
+            }
+            let rows = runtime.bodies.len() + runtime.body_entities.len();
+            assert_eq!(
+                runtime.has_unique_body_registration(entity, body, rows - 1),
+                Err(BodyRegistrationScanError::CapacityExceeded)
+            );
+            assert_eq!(
+                runtime.has_unique_body_registration(entity, body, rows),
+                Ok(false)
+            );
+        }
+    }
+
+    #[test]
+    fn unique_body_registration_rejects_public_displaced_forward_alias() {
+        let mut runtime = Box3dRuntime::new(AhoyBox3dConfig::default());
+        let entity = Entity::from_bits(7);
+        let other_entity = Entity::from_bits(8);
+        let body = box3d::BodyId::from_bits(u64::MAX);
+        runtime.register_body_id(entity, body);
+        runtime.register_body_id(other_entity, body);
+        runtime.register_body_id(entity, body);
+        assert_eq!(runtime.body(entity), Some(body));
+        assert_eq!(runtime.body_entity(body), Some(entity));
+        assert_eq!(
+            runtime.has_unique_body_registration(entity, body, 3),
+            Ok(false)
+        );
+        assert_eq!(
+            runtime.has_unique_body_registration(entity, body, 2),
+            Err(BodyRegistrationScanError::CapacityExceeded)
+        );
+    }
+
+    #[test]
+    fn unique_body_registration_rejects_public_displaced_reverse_alias() {
+        let mut runtime = Box3dRuntime::new(AhoyBox3dConfig::default());
+        let entity = Entity::from_bits(7);
+        let body = box3d::BodyId::from_bits(0);
+        let other_body = box3d::BodyId::from_bits(u64::MAX);
+        runtime.register_body_id(entity, body);
+        runtime.register_body_id(entity, other_body);
+        runtime.register_body_id(entity, body);
+        assert_eq!(runtime.body(entity), Some(body));
+        assert_eq!(runtime.body_entity(body), Some(entity));
+        assert_eq!(
+            runtime.has_unique_body_registration(entity, body, 3),
+            Ok(false)
+        );
+        assert_eq!(
+            runtime.has_unique_body_registration(entity, body, 2),
+            Err(BodyRegistrationScanError::CapacityExceeded)
+        );
+    }
+
+    #[test]
+    fn unique_body_registration_compares_full_ids_and_ignores_unrelated_stale_rows() {
+        let mut runtime = Box3dRuntime::new(AhoyBox3dConfig::default());
+        let entity = Entity::from_bits(7);
+        let next_entity = Entity::from_bits(7 | (1_u64 << 32));
+        let body = box3d::BodyId::from_bits(7);
+        let next_body = box3d::BodyId::from_bits(7 | (1_u64 << 48));
+        assert_ne!(entity, next_entity);
+        assert_ne!(body, next_body);
+        runtime.register_body_id(entity, body);
+        runtime.register_body_id(next_entity, next_body);
+        // Unrelated one-sided rows need not be globally consistent or live.
+        runtime
+            .bodies
+            .insert(Entity::from_bits(8), box3d::BodyId::from_bits(0));
+        runtime.body_entities.insert(u64::MAX, Entity::from_bits(9));
+        assert_eq!(
+            runtime.has_unique_body_registration(entity, body, 6),
+            Ok(true)
+        );
+        assert_eq!(
+            runtime.has_unique_body_registration(next_entity, next_body, 6),
+            Ok(true)
+        );
+        assert_eq!(
+            runtime.has_unique_body_registration(entity, body, 5),
+            Err(BodyRegistrationScanError::CapacityExceeded)
+        );
+        assert_eq!(
+            runtime.has_unique_body_registration(entity, next_body, 6),
+            Ok(false)
+        );
+        assert_eq!(
+            runtime.has_unique_body_registration(next_entity, body, 6),
+            Ok(false)
+        );
+    }
 
     #[test]
     fn native_checkpoint_observes_deferred_shapes_before_physics_step() {
