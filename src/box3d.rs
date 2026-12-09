@@ -2214,9 +2214,20 @@ fn finish_box3d_kcc_tick(
 fn spin_box3d_character_look(
     mut characters: Query<(&Box3dCharacterControllerState, &mut CharacterLook)>,
     time: Res<Time>,
+    runtime: NonSend<Box3dRuntime>,
 ) {
     for (state, mut look) in &mut characters {
-        if state.grounded.is_none() {
+        let Some(ground) = state.grounded else {
+            continue;
+        };
+        // Loose physics props carry the rider's position, not their view direction.
+        // Kinematic platforms retain their authored rotation inheritance.
+        let dynamic_support = ground
+            .entity
+            .and_then(|entity| runtime.body_entity_for_shape_entity(entity))
+            .and_then(|entity| runtime.body(entity))
+            .is_some_and(|body| body.is_valid() && body.body_type() == box3d::BodyType::Dynamic);
+        if dynamic_support {
             continue;
         }
         *look = CharacterLook::from_quat(
@@ -4744,6 +4755,67 @@ mod tests {
         assert!(claim.submitted().body_a.is_valid() && claim.joint().is_valid());
         assert_eq!(other.world().counters().body_count, 0);
         clear_box3d_pickup_constraints(app.world_mut()).unwrap();
+    }
+
+    #[test]
+    fn ground_motion_rotates_view_only_for_kinematic_platforms() {
+        use bevy_ecs::system::RunSystemOnce;
+
+        for body_type in [box3d::BodyType::Dynamic, box3d::BodyType::Kinematic] {
+            let mut world = World::new();
+            let support = world.spawn_empty().id();
+            // Compound props can report a shape entity distinct from the body owner.
+            let shape_entity = world.spawn_empty().id();
+            let mut runtime = Box3dRuntime::new(AhoyBox3dConfig {
+                gravity: Vec3::ZERO,
+                sub_steps: 8,
+            });
+            let body = runtime.world.create_body(box3d::BodyDef {
+                body_type,
+                ..Default::default()
+            });
+            let shape =
+                body.create_box(box3d::Vec3::new(5.0, 0.25, 5.0), box3d::ShapeDef::default());
+            let body_id = body.id();
+            let shape_id = shape.id();
+            std::mem::forget(shape);
+            std::mem::forget(body);
+            runtime.register_body_id(support, body_id);
+            runtime.register_shape_id(shape_entity, support, shape_id);
+            body_id.set_linear_velocity(box3d::Vec3::new(1.0, 0.0, 0.0));
+            body_id.set_angular_velocity(box3d::Vec3::new(0.0, 2.0, 0.0));
+
+            let delta = 1.0 / 60.0;
+            let cfg = Box3dCharacterController::default();
+            let pose = Transform::from_xyz(2.0, 0.25 + cfg.height * 0.5, 0.0);
+            let mut state = Box3dCharacterControllerState::default();
+            update_box3d_grounded(&runtime, &cfg, &mut state, &pose, delta);
+            assert_eq!(state.grounded.unwrap().entity, Some(shape_entity));
+            assert!(state.platform_velocity.length() > 0.1);
+            assert!((state.platform_angular_velocity.y - 2.0).abs() < 1e-5);
+            let look = CharacterLook {
+                yaw: 0.7,
+                pitch: -0.3,
+            };
+            let actor = world.spawn((state, look.clone())).id();
+            let mut time = Time::<()>::default();
+            time.advance_by(Duration::from_secs_f32(delta));
+            world.insert_resource(time);
+            world.insert_non_send_resource(runtime);
+            world.run_system_once(spin_box3d_character_look).unwrap();
+
+            let actual = world.get::<CharacterLook>(actor).unwrap();
+            let expected_yaw = if body_type == box3d::BodyType::Dynamic {
+                look.yaw
+            } else {
+                look.yaw + 2.0 * delta
+            };
+            assert!(
+                (actual.yaw - expected_yaw).abs() < 1e-5,
+                "support {body_type:?}: unexpected view rotation {actual:?}"
+            );
+            assert!((actual.pitch - look.pitch).abs() < 1e-5);
+        }
     }
 
     #[test]
