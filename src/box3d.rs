@@ -52,9 +52,9 @@ pub mod prelude {
         AhoyBox3dBody, AhoyBox3dCollider, AhoyBox3dConfig, AhoyBox3dPlugin, AhoyBox3dShape,
         AhoyBox3dSystems, AhoyBox3dVelocity, Box3dBodyType, Box3dCastHit, Box3dCharacterController,
         Box3dCharacterControllerOrder, Box3dCharacterControllerState, Box3dColliderShape,
-        Box3dHolding, Box3dLadder, Box3dMantleState, Box3dPickupAction, Box3dPickupActor,
-        Box3dPickupDebugState, Box3dPickupInput, Box3dPickupInputExternallyDriven, Box3dRuntime,
-        Box3dWater,
+        Box3dHoldPassage, Box3dHolding, Box3dLadder, Box3dMantleState, Box3dPickupAction,
+        Box3dPickupActor, Box3dPickupDebugState, Box3dPickupInput,
+        Box3dPickupInputExternallyDriven, Box3dRuntime, Box3dWater,
         bevy_box3d::{
             Box3dBody, Box3dConfig, Box3dContactEnded, Box3dContactHit, Box3dContactStarted,
             Box3dDebugConfig, Box3dDebugPlugin, Box3dPlugin, Box3dSensorEnded, Box3dSensorStarted,
@@ -454,7 +454,7 @@ pub struct AhoyBox3dShape {
 
 /// Source-style pickup actor for dynamic Box3D bodies.
 #[derive(Clone, Copy, Debug, PartialEq, Component)]
-#[require(Transform, CharacterLook)]
+#[require(Transform, CharacterLook, Box3dHoldPassage)]
 pub struct Box3dPickupActor {
     pub prop_filter: box3d::QueryFilter,
     pub max_distance: f32,
@@ -488,6 +488,54 @@ impl Default for Box3dPickupActor {
 pub struct Box3dHolding {
     pub body: Entity,
     pub local_point: Vec3,
+}
+
+/// A rigid motion a [`Box3dPickupActor`]'s grab goes through, such as a
+/// portal's: the game supplies it, and the pickup treats the actor as if
+/// its eye and look were mapped by it. The default (no aim, an identity
+/// hold) is the plain pickup.
+#[derive(Clone, Copy, Debug, PartialEq, Component)]
+pub struct Box3dHoldPassage {
+    /// Where this tick's grab ray goes through: the motion, and how far
+    /// from the eye along the look the ray reaches it. A `Pull` then casts
+    /// from there on, mapped by the motion, for the rest of the reach.
+    pub aim: Option<(Transform, f32)>,
+    /// The motion the held body is seen through: the hold pulls it toward
+    /// the mapped look and a throw goes along it. A `Pull` sets it from
+    /// `aim`, `Drop` and `Throw` put it back to the identity, and the game
+    /// changes it when the body or the actor goes through.
+    pub hold: Transform,
+}
+
+impl Default for Box3dHoldPassage {
+    fn default() -> Self {
+        Self {
+            aim: None,
+            hold: Transform::IDENTITY,
+        }
+    }
+}
+
+/// The ray a `Pull` casts for an actor with its eye at `eye` looking along
+/// `forward`: its start, its direction and how far it reaches. Straight
+/// from the eye out to `max_distance`, or, through `aim` (see
+/// [`Box3dHoldPassage::aim`]), from where it comes out of the motion, for
+/// the reach left. Public so a game can cast the very same ray.
+pub fn box3d_pickup_ray(
+    actor: &Box3dPickupActor,
+    eye: Vec3,
+    forward: Vec3,
+    aim: Option<(Transform, f32)>,
+) -> (Vec3, Vec3, f32) {
+    let reach = actor.max_distance.max(0.0);
+    match aim {
+        None => (eye, forward, reach),
+        Some((passage, skip)) => (
+            passage.transform_point(eye + forward * skip),
+            passage.rotation * forward,
+            (reach - skip).max(0.0),
+        ),
+    }
 }
 
 /// Opts an articulated body into solver-joint pickup behavior.
@@ -830,6 +878,9 @@ fn clear_pickup_holding(world: &mut World, actor: Entity) {
         entity.remove::<Box3dHolding>();
         if let Some(mut state) = entity.get_mut::<Box3dCharacterControllerState>() {
             state.held_body = None;
+        }
+        if let Some(mut passage) = entity.get_mut::<Box3dHoldPassage>() {
+            passage.hold = Transform::IDENTITY;
         }
     }
 }
@@ -1494,13 +1545,14 @@ fn handle_box3d_pickup_input(
         &Box3dCharacterController,
         &mut Box3dCharacterControllerState,
         Option<&Box3dHolding>,
+        Option<&mut Box3dHoldPassage>,
     )>,
     mut debug: ResMut<Box3dPickupDebugState>,
 ) {
     for input in inputs.read() {
         match input.action {
             Box3dPickupAction::Pull => {
-                let Ok((mut actor, transform, look, controller, mut state, holding)) =
+                let Ok((mut actor, transform, look, controller, mut state, holding, passage)) =
                     actors.get_mut(input.actor)
                 else {
                     continue;
@@ -1516,11 +1568,20 @@ fn handle_box3d_pickup_input(
                 {
                     continue;
                 }
-                let ray_origin = box3d_pickup_eye_position(transform, controller, &state);
-                let ray_direction = box3d_pickup_forward(look);
-                let Some((body_entity, hit_point)) =
-                    find_box3d_pickup_body(&runtime, &actor, ray_origin, ray_direction)
-                else {
+                // Straight from the eye, or on through the game's passage.
+                let aim = passage.as_deref().and_then(|passage| passage.aim);
+                let (ray_origin, ray_direction, reach) = box3d_pickup_ray(
+                    &actor,
+                    box3d_pickup_eye_position(transform, controller, &state),
+                    box3d_pickup_forward(look),
+                    aim,
+                );
+                let Some((body_entity, hit_point)) = find_box3d_pickup_body_along(
+                    &runtime,
+                    &actor,
+                    ray_origin,
+                    ray_direction * reach,
+                ) else {
                     continue;
                 };
                 let Some(body) = runtime.body(body_entity) else {
@@ -1532,7 +1593,9 @@ fn handle_box3d_pickup_input(
                 let body_position = from_box3d_vec3(body_transform.p);
                 let body_rotation = from_box3d_quat(body_transform.q);
                 let hit_point = from_box3d_vec3(hit_point);
-                actor.preferred_distance = ray_origin.distance(hit_point);
+                // Along the whole ray: through a passage, the part before it too.
+                actor.preferred_distance =
+                    aim.map_or(0.0, |(_, skip)| skip) + ray_origin.distance(hit_point);
                 debug.hit_point = Some(hit_point);
                 debug.target_point = Some(hit_point);
                 if let Ok(articulated) = articulated_bodies.get(body_entity) {
@@ -1595,9 +1658,12 @@ fn handle_box3d_pickup_input(
                     local_point: body_rotation.inverse() * (hit_point - body_position),
                 });
                 state.held_body = Some(body_entity);
+                if let Some(mut passage) = passage {
+                    passage.hold = aim.map_or(Transform::IDENTITY, |(passage, _)| passage);
+                }
             }
             Box3dPickupAction::Drop | Box3dPickupAction::Throw => {
-                let Ok((actor, _transform, look, _controller, mut state, holding)) =
+                let Ok((actor, _transform, look, _controller, mut state, holding, passage)) =
                     actors.get_mut(input.actor)
                 else {
                     continue;
@@ -1640,7 +1706,11 @@ fn handle_box3d_pickup_input(
                     }
                     body
                 };
-                let ray_direction = box3d_pickup_forward(look);
+                // A body held through a passage goes along the mapped look.
+                let hold = passage
+                    .as_deref()
+                    .map_or(Transform::IDENTITY, |passage| passage.hold);
+                let ray_direction = hold.rotation * box3d_pickup_forward(look);
                 if constraints.retire(input.actor, &runtime).is_err() {
                     continue;
                 }
@@ -1652,6 +1722,9 @@ fn handle_box3d_pickup_input(
                 debug.hit_point = None;
                 debug.target_point = None;
                 state.held_body = None;
+                if let Some(mut passage) = passage {
+                    passage.hold = Transform::IDENTITY;
+                }
             }
         }
     }
@@ -1671,6 +1744,7 @@ fn update_box3d_pickup_holds(
         &Box3dCharacterController,
         &Box3dCharacterControllerState,
         &Box3dHolding,
+        Option<&Box3dHoldPassage>,
     )>,
     mut debug: ResMut<Box3dPickupDebugState>,
 ) {
@@ -1681,7 +1755,7 @@ fn update_box3d_pickup_holds(
         .filter_map(|(actor, claim)| {
             let current = actors
                 .get(*actor)
-                .is_ok_and(|(_, _, _, _, _, state, holding)| {
+                .is_ok_and(|(_, _, _, _, _, state, holding, _)| {
                     !state.noclip
                         && holding.body == claim.held_entity
                         && state.held_body == Some(claim.held_entity)
@@ -1711,7 +1785,7 @@ fn update_box3d_pickup_holds(
     if !delta.is_finite() || delta <= 0.0 {
         return;
     }
-    for (actor_entity, actor, transform, look, controller, state, holding) in &actors {
+    for (actor_entity, actor, transform, look, controller, state, holding, passage) in &actors {
         if state.noclip
             || retired.contains(&actor_entity)
             || constraints.blocked.contains(&actor_entity)
@@ -1724,8 +1798,13 @@ fn update_box3d_pickup_holds(
         if !body.is_valid() || body.body_type() != box3d::BodyType::Dynamic {
             continue;
         }
-        let target = box3d_pickup_eye_position(transform, controller, state)
-            + box3d_pickup_forward(look) * actor.preferred_distance.max(0.0);
+        // Through a passage, the point along the mapped look, where the
+        // body is.
+        let hold = passage.map_or(Transform::IDENTITY, |passage| passage.hold);
+        let target = hold.transform_point(
+            box3d_pickup_eye_position(transform, controller, state)
+                + box3d_pickup_forward(look) * actor.preferred_distance.max(0.0),
+        );
         debug.target_point = Some(target);
         if let Some(claim) = constraints.records.get(&actor_entity) {
             claim.submitted.body_a.set_target_transform(
@@ -1807,16 +1886,32 @@ fn box3d_point_impulse_for_velocity_change(
     impulse.is_finite().then_some(impulse)
 }
 
+#[cfg(test)]
 fn find_box3d_pickup_body(
     runtime: &Box3dRuntime,
     actor: &Box3dPickupActor,
     origin: Vec3,
     direction: Vec3,
 ) -> Option<(Entity, box3d::Vec3)> {
+    find_box3d_pickup_body_along(
+        runtime,
+        actor,
+        origin,
+        direction * actor.max_distance.max(0.0),
+    )
+}
+
+/// The body a `Pull` takes along the ray from `origin` by `translation`.
+fn find_box3d_pickup_body_along(
+    runtime: &Box3dRuntime,
+    actor: &Box3dPickupActor,
+    origin: Vec3,
+    translation: Vec3,
+) -> Option<(Entity, box3d::Vec3)> {
     let mut hit_body = None;
     runtime.world.cast_ray(
         to_box3d_vec3(origin),
-        to_box3d_vec3(direction * actor.max_distance.max(0.0)),
+        to_box3d_vec3(translation),
         actor.prop_filter,
         |hit| {
             let Some(body_entity) = runtime.body_entity_for_shape(hit.shape.id()) else {
@@ -5427,6 +5522,95 @@ mod tests {
         );
         assert!(
             cast_box3d_character(&runtime, &cfg, &held_state, origin, Vec3::NEG_Z * 2.0).is_none()
+        );
+    }
+
+    /// An actor whose grab goes through a passage (a portal) grabs what
+    /// the mapped ray meets, not what is straight ahead, holds it toward the
+    /// mapped look and throws it along it.
+    #[test]
+    fn pickup_through_a_passage_holds_and_throws_along_the_mapped_look() {
+        let (mut app, actor, _) = pickup_test_app();
+        let controller = Box3dCharacterController::default();
+        let state = Box3dCharacterControllerState::default();
+        let eye = box3d_pickup_eye_position(&Transform::default(), &controller, &state);
+        let forward = box3d_pickup_forward(&CharacterLook::default());
+        // In 1 m ahead, out 10 m to the side, turned a quarter.
+        let passage = Transform::from_xyz(10.0, 0.0, 0.0)
+            .with_rotation(Quat::from_rotation_y(core::f32::consts::FRAC_PI_2));
+        let skip = 1.0;
+        let (origin, direction, reach) = box3d_pickup_ray(
+            &Box3dPickupActor::default(),
+            eye,
+            forward,
+            Some((passage, skip)),
+        );
+        assert!((origin - passage.transform_point(eye + forward * skip)).length() < 1e-5);
+        assert!((reach - 2.0).abs() < 1e-5);
+        // A loose box 1 m on past the far opening (its near face 0.75 m on).
+        let far = app.world_mut().spawn_empty().id();
+        {
+            let mut runtime = app.world_mut().non_send_resource_mut::<Box3dRuntime>();
+            let body = runtime
+                .world()
+                .create_body(box3d::BodyDef::dynamic_at(to_box3d_vec3(
+                    origin + direction,
+                )));
+            let shape = body.create_box(
+                box3d::Vec3::new(0.25, 0.25, 0.25),
+                box3d::ShapeDef::default(),
+            );
+            let (body_id, shape_id) = (body.id(), shape.id());
+            std::mem::forget(shape);
+            std::mem::forget(body);
+            runtime.register_body_id(far, body_id);
+            runtime.register_shape_id(far, far, shape_id);
+        }
+        app.world_mut()
+            .get_mut::<Box3dHoldPassage>(actor)
+            .expect("required by the actor")
+            .aim = Some((passage, skip));
+        pickup_input(&mut app, actor, Box3dPickupAction::Pull);
+        assert_eq!(
+            app.world().get::<Box3dHolding>(actor).unwrap().body,
+            far,
+            "the box through the passage, not the one straight ahead"
+        );
+        assert_eq!(
+            app.world().get::<Box3dHoldPassage>(actor).unwrap().hold,
+            passage
+        );
+        let distance = app
+            .world()
+            .get::<Box3dPickupActor>(actor)
+            .unwrap()
+            .preferred_distance;
+        assert!((distance - (skip + 0.75)).abs() < 1e-3, "{distance}");
+
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_secs_f32(1.0 / 60.0));
+        app.world_mut().run_schedule(PickupTestStep);
+        let target = app
+            .world()
+            .resource::<Box3dPickupDebugState>()
+            .target_point
+            .unwrap();
+        let expected = passage.transform_point(eye + forward * distance);
+        assert!((target - expected).length() < 1e-4, "{target} {expected}");
+
+        pickup_input(&mut app, actor, Box3dPickupAction::Throw);
+        assert!(app.world().get::<Box3dHolding>(actor).is_none());
+        assert_eq!(
+            app.world().get::<Box3dHoldPassage>(actor).unwrap().hold,
+            Transform::IDENTITY
+        );
+        let runtime = app.world().non_send_resource::<Box3dRuntime>();
+        let velocity = from_box3d_vec3(runtime.body(far).unwrap().linear_velocity());
+        let expected = direction * Box3dPickupActor::default().throw_speed;
+        assert!(
+            (velocity - expected).length() < 1e-3,
+            "{velocity} {expected}"
         );
     }
 
